@@ -50,7 +50,7 @@ pub struct SdkBackend {
 pub struct PendingResponder {
     pub(super) responder: Responder,
     // The SDK holds this slot only until the original request is answered or the connection closes.
-    pub(super) _permission_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(super) _request_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// D11：后端中立应答句柄（在锁外使用，避免持锁等待写通道）。
@@ -82,16 +82,28 @@ impl ResponderHandle {
         code: agent_client_protocol_schema::v1::ErrorCode,
         message: &str,
     ) -> bool {
+        self.respond_error_data(request_id, code, message, None)
+            .await
+    }
+
+    pub async fn respond_error_data(
+        self,
+        request_id: super::RequestId,
+        code: agent_client_protocol_schema::v1::ErrorCode,
+        message: &str,
+        data: Option<serde_json::Value>,
+    ) -> bool {
         let responder = self
             .pending_requests
             .lock()
             .ok()
             .and_then(|mut pending| pending.remove(&request_id));
+        let mut error = agent_client_protocol::Error::new(i32::from(code), message);
+        if let Some(data) = data {
+            error = error.data(data);
+        }
         match responder {
-            Some(pending) => pending
-                .responder
-                .respond_with_error(agent_client_protocol::Error::new(i32::from(code), message))
-                .is_ok(),
+            Some(pending) => pending.responder.respond_with_error(error).is_ok(),
             None => false,
         }
     }
@@ -357,6 +369,22 @@ fn observe_message(
     hub: &AcpWireHub,
     direction: WireDirection,
 ) {
+    use agent_client_protocol::RawJsonRpcMessage as Message;
+    match (&direction, message) {
+        (WireDirection::PylonToAgent, Message::Request(r)) => {
+            if let Some(id) = sdk_request_id_to_pylon(&r.id) {
+                hub.observe_request_scope(id, true);
+            }
+        }
+        (WireDirection::AgentToPylon, Message::Response(r)) => {
+            use agent_client_protocol_schema::rpc::Response;
+            let (Response::Result { id, .. } | Response::Error { id, .. }) = r;
+            if let Some(id) = sdk_request_id_to_pylon(id) {
+                hub.observe_request_scope(id, false);
+            }
+        }
+        _ => {}
+    }
     if !hub.is_enabled() {
         return;
     }

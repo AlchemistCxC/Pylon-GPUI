@@ -16,10 +16,17 @@
 //! 门控）。Cargo 的包内 bin 会隐式链接本包 lib，编它等于编整个 app 依赖图（CI
 //! 实测 405 crate / 5m26s），故迁为独立 crate，依赖面只剩 serde_json + std。
 
+mod gpui_host;
+mod gpui_session;
+
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 fn main() {
+    if std::env::var_os("PYLON_FAKE_HOST_SCENARIO").is_some() {
+        gpui_host::run();
+        return;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let config = Config::parse(&args).unwrap_or_else(|error| {
         eprintln!("pylon-fake-agent: {error}\n{}", Config::usage());
@@ -456,6 +463,9 @@ impl FakeAgent {
             .and_then(Value::as_str)
             .map(str::to_string);
         let Some(method) = method else {
+            if self.config.scenario.starts_with("gpui-") {
+                return self.gpui_reply(&request, out);
+            }
             if self.config.scenario == "permission-burst" {
                 return Flow::Continue;
             }
@@ -557,6 +567,9 @@ impl FakeAgent {
         let config = self.config.clone();
         match config.scenario.as_str() {
             // ── golden 家族：单一 handler，prompt 行为按场景名分支 ──
+            "gpui-auth" | "gpui-session" | "gpui-resume-fallback" => {
+                self.gpui_session(method, &id, &params, out)
+            }
             "permission-burst" => self.permission_burst(method, &id, out),
             "initialize" | "new_load" | "prompt" | "tool" | "permission" | "done_error"
             | "cancel" | "reconnect" => self.handle_golden(method, &id, &params, out),

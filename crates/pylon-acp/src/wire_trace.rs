@@ -121,6 +121,7 @@ pub struct AcpWireHub {
     records: Mutex<AllocRingBuffer<Arc<WireRecord>>>,
     capacity: usize,
     canonical_correlations: Mutex<BTreeMap<u64, CanonicalCorrelation>>,
+    scoped_requests: Mutex<std::collections::HashSet<crate::RequestId>>,
     inbound_ordinals: Mutex<VecDeque<u64>>,
     inbound_ordinal_overflowed: AtomicBool,
 }
@@ -164,6 +165,22 @@ pub struct WireJsonlSnapshot {
 }
 
 impl AcpWireHub {
+    /// Request-scoped elicitation must reference a live, actual SDK wire ID.
+    pub fn has_request_scope(&self, id: &crate::RequestId) -> bool {
+        self.scoped_requests.lock().is_ok_and(|s| s.contains(id))
+    }
+    pub(crate) fn observe_request_scope(&self, id: crate::RequestId, open: bool) {
+        if let Ok(mut scopes) = self.scoped_requests.lock() {
+            if open {
+                if scopes.len() < 64 {
+                    scopes.insert(id);
+                }
+            } else {
+                scopes.remove(&id);
+            }
+        }
+    }
+
     pub fn new(correlation: RuntimeCorrelation, capacity: usize) -> Arc<Self> {
         let trace_id: Arc<str> =
             Arc::from(format!("{}-{}", correlation.agent_id, next_trace_id()).as_str());
@@ -182,6 +199,7 @@ impl AcpWireHub {
             records: Mutex::new(AllocRingBuffer::new(capacity.max(1))),
             capacity: capacity.max(1),
             canonical_correlations: Mutex::new(BTreeMap::new()),
+            scoped_requests: Default::default(),
             inbound_ordinals: Mutex::new(VecDeque::new()),
             inbound_ordinal_overflowed: AtomicBool::new(false),
         })

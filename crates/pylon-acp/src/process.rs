@@ -134,6 +134,8 @@ use pylon_foundations::job_object::KillOnCloseJob;
 /// 被管理的 ACP 子进程（acp/mod.rs 的 `AcpClient.child` 持有）。
 pub struct ManagedChild {
     child: Option<Child>,
+    #[cfg(unix)]
+    terminal_group: Option<libc::pid_t>,
     /// Windows：进程树清理 job。句柄关闭即终止整棵进程树（KILL_ON_JOB_CLOSE）；
     /// 创建/挂接失败时为 None，kill 时回退 taskkill。
     #[cfg(windows)]
@@ -144,6 +146,8 @@ impl ManagedChild {
     pub fn empty() -> Self {
         Self {
             child: None,
+            #[cfg(unix)]
+            terminal_group: None,
             #[cfg(windows)]
             job: None,
         }
@@ -152,12 +156,38 @@ impl ManagedChild {
     pub fn new(child: Child) -> Self {
         let mut managed = Self {
             child: Some(child),
+            #[cfg(unix)]
+            terminal_group: None,
             #[cfg(windows)]
             job: None,
         };
         #[cfg(windows)]
         managed.attach_job();
         managed
+    }
+
+    pub(crate) fn new_terminal(child: Child) -> Self {
+        let owner = Self::new(child);
+        #[cfg(unix)]
+        {
+            let mut owner = owner;
+            owner.terminal_group = owner.pid().and_then(|id| libc::pid_t::try_from(id).ok());
+            owner
+        }
+        #[cfg(not(unix))]
+        {
+            owner
+        }
+    }
+
+    #[cfg(unix)]
+    fn finish_terminal_group(&mut self) {
+        if let Some(group) = self.terminal_group.take() {
+            // SAFETY: terminal children start a dedicated group via process_group(0).
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
+            }
+        }
     }
 
     /// Windows：spawn 后立即把子进程挂进 KILL_ON_JOB_CLOSE job。赋值发生在子进程
@@ -251,12 +281,18 @@ impl ManagedChild {
     /// Non-blocking process status used by supervisors that own their own
     /// protocol/event loops. `None` means the child is still running.
     pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, AcpError> {
-        self.child
+        let status = self
+            .child
             .as_mut()
             .map(|child| child.try_wait())
             .transpose()
             .map(|status| status.flatten())
-            .map_err(|error| AcpError::Child(format!("try_wait failed: {error}")))
+            .map_err(|error| AcpError::Child(format!("try_wait failed: {error}")))?;
+        #[cfg(unix)]
+        if status.is_some() {
+            self.finish_terminal_group();
+        }
+        Ok(status)
     }
 
     /// Request termination while retaining ownership for escalation. The
@@ -286,6 +322,8 @@ impl ManagedChild {
     }
 
     pub fn kill_and_wait(&mut self) -> Result<(), AcpError> {
+        #[cfg(unix)]
+        self.finish_terminal_group();
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };

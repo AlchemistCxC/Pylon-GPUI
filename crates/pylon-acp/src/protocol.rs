@@ -423,7 +423,7 @@ pub fn prompt_blocks(
         let file = std::fs::File::open(path)
             .map_err(|error| format!("attachment read failed for {}: {error}", path.display()))?;
         let mut bytes = Vec::new();
-        file.take(limits.max_attachment_bytes + 1)
+        file.take(limits.max_attachment_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|error| format!("attachment read failed for {}: {error}", path.display()))?;
         if bytes.len() as u64 > limits.max_attachment_bytes {
@@ -451,6 +451,12 @@ pub fn prompt_blocks(
                     ))
                     .map_err(|error| format!("serialize image block: {error}"))?,
                 );
+            }
+            Some(mime) if mime.starts_with("audio/") => {
+                blocks.push(serde_json::json!({
+                    "type": "audio", "mimeType": mime,
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes)
+                }));
             }
             Some(mime) if mime.starts_with("text/") => {
                 let content = String::from_utf8(bytes).map_err(|error| {

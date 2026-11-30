@@ -1,7 +1,7 @@
 use super::{Agent, Catalog};
 use pylon_core::{
     agent_catalog::{self, CatalogSetModelApi},
-    agent_config::{AgentDef, HostToolsMode, SetModelApi, validate_acp_section},
+    agent_config::{AgentDef, SetModelApi, validate_acp_section},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -70,8 +70,15 @@ fn provider(def: &AgentDef) -> Result<Option<String>, String> {
 }
 
 fn decode(id: &str, value: &Value) -> Result<AgentDef, String> {
+    let mut launch = value.clone();
+    if let Some(servers) = launch
+        .as_object_mut()
+        .and_then(|fields| fields.remove("mcpServers"))
+    {
+        super::management::mcp_servers(&servers)?;
+    }
     let mut unknown = None;
-    let mut def: AgentDef = serde_ignored::deserialize(value, |path| {
+    let mut def: AgentDef = serde_ignored::deserialize(&launch, |path| {
         unknown.get_or_insert_with(|| path.to_string());
     })
     .map_err(|_| {
@@ -127,39 +134,6 @@ fn decode(id: &str, value: &Value) -> Result<AgentDef, String> {
     def.provider = provider(&def)?;
     let protocol = def.acp.get_or_insert_with(Default::default);
     validate_acp_section(id, protocol).map_err(|e| e.to_string())?;
-    for (field, mode) in [
-        ("host_tools", protocol.host_tools),
-        ("host_terminal", protocol.host_terminal),
-    ] {
-        if mode.is_some_and(|m| m != HostToolsMode::Agent) {
-            return Err(format!(
-                "Agent {id} 的 acp.{field} 请求了当前 GPUI 不支持的宿主工具"
-            ));
-        }
-    }
-    if let Some(mode) = def.env.get("PYLON_ACP_HOST_TOOLS").map(|v| v.trim()) {
-        let valid = match mode {
-            "" | "agent" => true,
-            "host" | "unrestricted" | "permissive" => {
-                protocol.host_tools.is_some() && protocol.host_terminal.is_some()
-            }
-            _ => false,
-        };
-        if !valid {
-            return Err(format!(
-                "Agent {id} 的 env.PYLON_ACP_HOST_TOOLS 与 GPUI 的宿主能力不兼容"
-            ));
-        }
-    }
-    if protocol
-        .initialize_caps
-        .as_ref()
-        .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
-    {
-        return Err(format!(
-            "Agent {id} 的 acp.initialize_caps 请求了当前 GPUI 不支持的能力"
-        ));
-    }
     if protocol.set_model_api.is_none() {
         protocol.set_model_api = Some(if value.get("set_model_api").is_some() {
             if def.set_model_api {
@@ -181,6 +155,7 @@ fn decode(id: &str, value: &Value) -> Result<AgentDef, String> {
             }
         });
     }
+    crate::acp::host::caps::Capabilities::resolve(&def).map_err(|e| format!("Agent {id}: {e}"))?;
     Ok(def)
 }
 
@@ -234,6 +209,9 @@ pub(super) fn materialize(entries: &Entries) -> Result<Catalog, String> {
         agent.cwd = def.cwd.map(Into::into);
         agent.provider = def.provider;
         agent.protocol = def.acp;
+        if let Some(servers) = raw.get("mcpServers") {
+            agent.mcp_servers = super::management::mcp_servers(servers)?;
+        }
         agent.default = def.default;
         agents.push(agent);
     }

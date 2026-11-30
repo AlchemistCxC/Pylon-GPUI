@@ -1,0 +1,6 @@
+agents:
+  fixture:
+    name: 离线交互测试 Agent
+    transport: subprocess
+    exe: ../target/debug/pylon-fake-agent.exe
+    args: ["--scenario", "gpui-session"]

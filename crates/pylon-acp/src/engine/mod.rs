@@ -50,11 +50,12 @@ mod test_support;
 
 use inbound::{crash_control_frame, transport_failure_reason, SpillState};
 pub(crate) use inbound::{spawn_inbound_pump, InboundRelay, InboundTelemetry, PublishOutcome};
+pub use outbound::ResponderHandle;
 use outbound::{
     byte_streams, complete_prepared, map_sdk_error, publish_inbound, run_wire_bridge,
     sdk_request_id_to_pylon, send_keep_rx_prepared, SdkEngineConfig, SdkPreparedRpc,
 };
-pub(crate) use outbound::{prepared_sdk_rpc, ResponderHandle, SdkBackend, SdkOutbound};
+pub(crate) use outbound::{prepared_sdk_rpc, SdkBackend, SdkOutbound};
 pub use prompt_wait::{
     wait_prompt_with_recovery, CancelSettleResolution, CrashReason, PromptTimeoutKind,
     PromptWaitOutcome,
@@ -99,6 +100,7 @@ pub fn spawn_sdk_client(
     let wire = config.wire.clone();
     let prediction = config.prediction;
     let permission_slots = Arc::new(tokio::sync::Semaphore::new(crate::MAX_PENDING_PERMISSIONS));
+    let host_slots = Arc::new(tokio::sync::Semaphore::new(48));
     // #99：spill 续投泵（inbox 满时的续投者；过载后退出）。
     let _pump = spawn_inbound_pump(relay.clone());
     tokio::spawn(async move {
@@ -113,6 +115,7 @@ pub fn spawn_sdk_client(
                     let active_replay_requests = active_replay_requests.clone();
                     let pending_requests = pending_requests.clone();
                     let permission_slots = permission_slots.clone();
+                    let host_slots=host_slots.clone();
                     let wire = wire.clone();
                     async move {
                         match message {
@@ -141,11 +144,31 @@ pub fn spawn_sdk_client(
                                             return Ok(Handled::Yes);
                                         }
                                     }
-                                } else { None };
+                                } else {
+                                    match host_slots.try_acquire_owned() {
+                                        Ok(slot)=>Some(slot),
+                                        Err(_)=>{
+                                            wire.take_inbound_ordinal();
+                                            responder.respond_with_error(agent_client_protocol::Error::new(
+                                                -32603,"Too many outstanding host requests"))?;
+                                            return Ok(Handled::Yes);
+                                        }
+                                    }
+                                };
                                 let id = sdk_request_id_to_pylon(responder.id());
+                                if id.is_none() {
+                                    wire.take_inbound_ordinal();
+                                    responder.respond_with_error(agent_client_protocol::Error::new(-32600,"Unsupported JSON-RPC request id"))?;
+                                    return Ok(Handled::Yes);
+                                }
                                 if let Some(id) = &id {
                                     if let Ok(mut pending) = pending_requests.lock() {
-                                        pending.insert(id.clone(), outbound::PendingResponder { responder, _permission_slot: slot });
+                                        if pending.contains_key(id) {
+                                            wire.take_inbound_ordinal();
+                                            responder.respond_with_error(agent_client_protocol::Error::new(-32600,"Duplicate outstanding request id"))?;
+                                            return Ok(Handled::Yes);
+                                        }
+                                        pending.insert(id.clone(), outbound::PendingResponder { responder, _request_slot: slot });
                                     }
                                 }
                                 // 所有权移交：SDK 已把帧解析成拥有所有权的消息，
