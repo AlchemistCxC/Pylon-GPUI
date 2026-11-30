@@ -105,6 +105,45 @@ function makeItems(prefix: string, count: number, content: string): MessageListI
 const MATERIALIZED_BOUND = 24
 
 describe('PlainMessageList #243 行虚拟化', () => {
+  it('reuses unaffected rows without walking their keys on tail-only publications', () => {
+    const { scroller, mountList } = mountScroller()
+    let port!: MessageListPort
+    let keyReads = 0
+    const initial = makeItems('m', 3000, 'history').map(item => ({
+      get key() { keyReads++; return item.key },
+      descriptor: item.descriptor,
+    }))
+    mountList(() => <PlainMessageList initialItems={[]} virtualization="on" scrollViewport={() => scroller}
+      onPortReady={value => { port = value }} renderItem={item => item.key} />)
+    port.setItems(initial)
+    keyReads = 0
+    const start = performance.now()
+    for (let index = 0; index < 60; index++) {
+      const next = initial.slice()
+      next[next.length - 1] = { key: 'm2999', descriptor: descriptor({
+        id: 'm2999', role: 'assistant', sender: 'agent', content: 'updated ' + index, time: '10:00',
+      }) }
+      port.setItems(next)
+    }
+    if (process.env.PYLON_DISPLAY_PERF) console.info({ rows: initial.length, ticks: 60, keyReads, elapsedMs: performance.now() - start })
+    expect(keyReads).toBe(0)
+  })
+
+  it('recreates a removed virtual cell when its key returns with fresh content', async () => {
+    const { scroller, mountList } = mountScroller()
+    let port!: MessageListPort
+    const view = mountList(() => <PlainMessageList initialItems={[]} virtualization="on" scrollViewport={() => scroller}
+      onPortReady={value => { port = value }} renderItem={item => item.descriptor.renderMessage.message.content} />)
+    const items = makeItems('m', 40, 'before')
+    port.setItems(items)
+    const first = () => view.container.querySelector('[data-message-id="m0"]')
+    await waitFor(() => expect(first()).toHaveTextContent('before 0'))
+    port.setItems(items.slice(1))
+    await waitFor(() => expect(first()).toBeNull())
+    port.setItems([makeItems('m', 1, 'after')[0]!, ...items.slice(1)])
+    await waitFor(() => expect(first()).toHaveTextContent('after 0'))
+  })
+
   it('验收：1000 行会话下物化行 ≤ 视口 + overscan，其余行为占位盒', async () => {
     const { scroller, jumpTo, mountList } = mountScroller()
     let port!: MessageListPort

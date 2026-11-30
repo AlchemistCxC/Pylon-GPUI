@@ -17,7 +17,10 @@ import temml from 'temml'
  * （class/innerHTML 在 React 语义下 TS2322）。
  */
 const MATH_MARKUP_CACHE_LIMIT = 1024
+// Include generated MathML. A short TeX expression can expand into thousands of tags.
+const MATH_MARKUP_CACHE_CHARS = 512 * 1024
 const mathMarkupCache = new Map<string, string | null>()
+let cachedChars = 0
 
 export function renderMathMarkup(latex: string, display: boolean): string | null {
   const key = `${display ? 'd' : 'i'}\u0000${latex}`
@@ -35,10 +38,15 @@ export function renderMathMarkup(latex: string, display: boolean): string | null
   } catch {
     markup = null
   }
-  if (mathMarkupCache.size >= MATH_MARKUP_CACHE_LIMIT) {
+  const chars = key.length + (markup?.length ?? 0)
+  if (chars > MATH_MARKUP_CACHE_CHARS) return markup
+  while (mathMarkupCache.size >= MATH_MARKUP_CACHE_LIMIT || cachedChars + chars > MATH_MARKUP_CACHE_CHARS) {
     const oldest = mathMarkupCache.keys().next().value
-    if (oldest !== undefined) mathMarkupCache.delete(oldest)
+    if (oldest === undefined) break
+    cachedChars -= oldest.length + (mathMarkupCache.get(oldest)?.length ?? 0)
+    mathMarkupCache.delete(oldest)
   }
   mathMarkupCache.set(key, markup)
+  cachedChars += chars
   return markup
 }

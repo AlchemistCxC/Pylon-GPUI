@@ -7,7 +7,7 @@
  * 退化成 O(N²)（ADR-0006）。
  */
 import { beforeEach, describe, expect, it } from 'vitest'
-import { clearMarkdownRenderModelCache, getMarkdownRenderModel, graftBaseStats } from '../markdownRenderModel.ts'
+import { clearMarkdownRenderModelCache, getMarkdownRenderModel, graftBaseStats, peekMarkdownRenderModel } from '../markdownRenderModel.ts'
 import { markdownParseCounters, resetMarkdownParseCounters } from '../markdownParseCounters.ts'
 
 const MAX_GRAFT_BASE_CHARS = 256 * 1024
@@ -56,5 +56,21 @@ describe('#204 graft 基座字符预算', () => {
     expect(graftBaseStats().chars).toBeGreaterThan(0)
     clearMarkdownRenderModelCache()
     expect(graftBaseStats()).toEqual({ entries: 0, chars: 0 })
+  })
+
+  it('closing the workbench prevents pending tail parses from repopulating its cache', async () => {
+    const pending = tail('旧会话'.repeat(32_000))
+    clearMarkdownRenderModelCache()
+    expect((await pending).children.length).toBeGreaterThan(0)
+    expect(graftBaseStats()).toEqual({ entries: 0, chars: 0 })
+  })
+
+  it('the next workbench receives its full settled-model cache budget', async () => {
+    const before = 'a'.repeat(1_100_000)
+    await getMarkdownRenderModel(before)
+    clearMarkdownRenderModelCache()
+    const after = 'b'.repeat(1_100_000)
+    const model = await getMarkdownRenderModel(after)
+    expect(peekMarkdownRenderModel(after) === model).toBe(true)
   })
 })

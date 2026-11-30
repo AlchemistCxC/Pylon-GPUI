@@ -85,6 +85,8 @@ interface RowSpec {
 
 interface DerivedRows {
   readonly specs: readonly RowSpec[]
+  /** UTF-16 offset just after the last complete delimiter accepted by the splitter. */
+  readonly stableEnd: number
   /** specs 前 stableSpecs 项来自已提交块（文本只增不变），其余至多一项是增长尾块。 */
   readonly stableSpecs: number
   /** 当前文本的段落数（稳定块 + 尾块）——行集合的上界，只读诊断用。 */
@@ -131,18 +133,15 @@ function deriveRowSpecs(visible: string, final: boolean): DerivedRows {
     const text = trimRowStructuralWhitespace(unstable)
     if (text.length > 0) specs.push({ text, tail: !final })
   }
-  return { specs, stableSpecs, paragraphs: ends.length + (unstable.length > 0 ? 1 : 0) }
+  return { specs, stableEnd: start, stableSpecs, paragraphs: ends.length + (unstable.length > 0 ? 1 : 0) }
 }
 
 function StreamingMarkdownBlocks(props: { text: () => string; streaming: () => boolean; typewriter: boolean; settleMotion: boolean; inline?: boolean }) {
   let nextId = 1
-  // 行集合 = 当前文本的函数。这里刻意不保留任何独立于文本的累积状态：旧实现里的
-  // committedText / hiddenLeading / stableRows 累积 + reset() 正是漂移的来源。
-  let rendered: StreamingBlockRow[] = []
+  const rendered: StreamingBlockRow[] = []
   let lastText = ''
-  // stable 行文本只增不变（切分不变量：边界只前进），按位缓存修剪后的最终行文本，
-  // 后继发布省掉对全部已完成块的 slice+trim 重复分配；尾行永远重算，回退/换挡清空。
-  let cachedStableTexts: readonly string[] = []
+  let stableEnd = 0
+  let stableCount = 0
   const [rows, setRows] = createSignal<readonly StreamingBlockRow[]>([])
   const lastRowId = createMemo(() => rows().at(-1)?.id)
   const [typing, setTyping] = createSignal(false)
@@ -153,7 +152,6 @@ function StreamingMarkdownBlocks(props: { text: () => string; streaming: () => b
   })
 
   const reconcile = (text: string, final: boolean) => {
-    // 非后继输入（回退/换挡/重放）只作为只读计数，不再需要特殊分支：推导只看当前文本。
     const extendsPrevious = text.startsWith(lastText)
     const reset = !extendsPrevious
     // Reuse the prefix comparison already needed for row reconciliation.
@@ -167,35 +165,37 @@ function StreamingMarkdownBlocks(props: { text: () => string; streaming: () => b
       setTyping(false)
     }, 420)
     lastText = text
-    if (reset) cachedStableTexts = []
     // Providers may open an assistant stream with blank lines (for example right after a
     // reasoning phase). CommonMark drops them once the parser runs, but the plain fast
     // path renders each as an empty pre-wrap line, pushing the first generated characters
     // below the assistant indicator.
-    const derived = deriveRowSpecs(trimLeadingBlankLines(text), final)
-    const resolvedSpecs = derived.specs.map((spec, index) => cachedStableTexts[index] ?? spec.text)
-    cachedStableTexts = resolvedSpecs.slice(0, derived.stableSpecs)
-    // S0 只读计数：rows / textParagraphs > 1 说明行集合里出现了文本之外的边界（issue #55 判据）。
-    noteStreamingRowSet({ rows: derived.specs.length, paragraphs: derived.paragraphs, reset })
-    const nextRows: StreamingBlockRow[] = []
-    for (let index = 0; index < resolvedSpecs.length; index += 1) {
-      const specText = resolvedSpecs[index]!
-      const candidate = rendered[index]
+    // The splitter commits only a complete blank line outside fences and containers.
+    // Starting at that boundary has the same parser state as the start of the message.
+    // A replacement or rollback has no such prefix guarantee.
+    const offset = reset ? 0 : stableEnd
+    const firstRow = reset ? 0 : stableCount
+    const derived = deriveRowSpecs(trimLeadingBlankLines(text).slice(offset), final)
+    stableEnd = offset + derived.stableEnd
+    stableCount = firstRow + derived.stableSpecs
+    const previousCount = rendered.length
+    const nextCount = firstRow + derived.specs.length
+    noteStreamingRowSet({ rows: nextCount, paragraphs: firstRow + derived.paragraphs, reset })
+    for (let index = 0; index < derived.specs.length; index += 1) {
+      const spec = derived.specs[index]!
+      const candidate = rendered[firstRow + index]
       if (candidate === undefined) {
-        nextRows.push(createStreamingBlockRow(nextId++, specText, derived.specs[index]!.tail))
+        rendered.push(createStreamingBlockRow(nextId++, spec.text, spec.tail))
         continue
       }
       // 位置对账：文本未变就不碰 signal（不多余重解析），变了就地更新——保持 DOM 身份是
       // 尾块逐拍增长不闪烁、稳定块（含代码块）不重挂载的前提。
       const wasTail = candidate.tail()
-      if (candidate.text !== specText) candidate.update(specText)
-      candidate.setTail(derived.specs[index]!.tail)
-      if (props.settleMotion && !reset && wasTail && !derived.specs[index]!.tail) candidate.pulseSettle()
-      nextRows.push(candidate)
+      if (candidate.text !== spec.text) candidate.update(spec.text)
+      candidate.setTail(spec.tail)
+      if (props.settleMotion && !reset && wasTail && !spec.tail) candidate.pulseSettle()
     }
-    for (const removed of rendered.slice(nextRows.length)) removed.dispose()
-    rendered = nextRows
-    setRows(nextRows)
+    while (rendered.length > nextCount) rendered.pop()!.dispose()
+    if (nextCount !== previousCount) setRows(rendered.slice())
   }
 
   createEffect(() => {
