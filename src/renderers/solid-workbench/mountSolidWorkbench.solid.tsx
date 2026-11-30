@@ -30,20 +30,22 @@ const EMPTY_REVEALING_ROWS: ReadonlySet<string> = Object.freeze(new Set<string>(
  *
  * usage/config 类 0 文本事件（timeline/appliedEventIds/session.usage 对象每事件换新）
  * 在 R1a/R1b/R1c 之后所有显示消费引用全稳 → 签名全等 → 不向 Solid 显示链发表。
- * usage 的显示消费是数值（canonicalTokenCount → footer tokenCount），因此数值变化
- * 必然改变签名、必须放行；timeline 仅被纯标记空 div 消费，不进签名。
+ * footer 的 tokenCount 与中控的上下文已用、上限、占比均参与签名。单纯
+ * usage 对象换引用不唤醒渲染；timeline 仅被纯标记空 div 消费，不进签名。
  * runtime 契约零改动：slice 通知、revision 语义均不受影响。
  * （#520 收口：仅本文件发布门与自身测试消费，不再对外导出。）
  */
 function displayGateSignature(snapshot: WorkbenchRuntimeSnapshot): readonly unknown[] {
   const document = snapshot.document
+  const usage = document?.session.usage
   return [
     snapshot.sessionId, snapshot.ownerKey, snapshot.generation, snapshot.turnEpoch,
     snapshot.status, snapshot.error,
     snapshot.generating, snapshot.generationStart, snapshot.lastTokenAt, snapshot.thinkingStart,
     snapshot.generationPhase, snapshot.generationActivity, snapshot.summary,
     snapshot.tokenCount,
-    canonicalTokenCount(document?.session.usage, snapshot.tokenCount),
+    canonicalTokenCount(usage, snapshot.tokenCount),
+    usage?.contextUsed, usage?.contextLimit, usage?.contextPercent,
     snapshot.tasks,
     snapshot.availableModels, snapshot.activeModel, snapshot.availableModes, snapshot.activeMode,
     snapshot.canAttach, snapshot.promptImage, snapshot.terminalFence,

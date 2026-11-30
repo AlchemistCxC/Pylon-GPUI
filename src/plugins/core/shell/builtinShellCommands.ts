@@ -4,7 +4,7 @@ import type { PluginSettingValue } from '../../../plugin-runtime/settings/plugin
 import { THEME_SETTING_KEYS } from '../../../domains/theme/themeFieldDefs.ts'
 import { useThemeStore } from '../../../domains/theme/themeStore.ts'
 import { buildExportPayload, preflightImportPayload } from '../../../application/configExportImport.ts'
-import { activateInterfaceMode } from '../../../application/transactions/activateInterfaceMode.ts'
+import { activateInterfaceMode, resetThemeForActiveInterfaceMode } from '../../../application/transactions/activateInterfaceMode.ts'
 import { useInterfaceModeStore } from '../../../domains/interface/interfaceModeStore.ts'
 import { record, text } from '../../../utils/wireGuards.ts'
 
@@ -19,7 +19,7 @@ export function createBuiltinShellCommandDefinitions(): CommandDefinition[] {
     { id: 'theme.inspect', name: 'theme.inspect', description: '读取当前主题/视觉设置', priority: base + 4, execute: () => { const state = useThemeStore.getState(); return Object.fromEntries(THEME_SETTING_KEYS.map(key => [key, state[key]])) } },
     { id: 'theme.patch', name: 'theme.patch', description: '按 zone 修改主题字段', permission: 'gate', priority: base + 5, execute: ({ args }) => { const input = record(args); const zone = text(input.zone, 'zone'); const patch = record(input.patch); useThemeStore.getState().setZoneField(zone, patch); return { zone, patch } } },
     { id: 'theme.reset-zone', name: 'theme.reset-zone', description: '重置一个主题 zone', permission: 'gate', priority: base + 6, execute: ({ args }) => { const zone = text(record(args).zone, 'zone'); useThemeStore.getState().resetZone(zone); return { zone, reset: true } } },
-    { id: 'theme.reset', name: 'theme.reset', description: '重置全部主题设置', permission: 'gate', priority: base + 7, execute: () => { useThemeStore.getState().resetTheme(); return { reset: true } } },
+    { id: 'theme.reset', name: 'theme.reset', description: '重置全部主题设置', permission: 'gate', priority: base + 7, execute: () => ({ reset: resetThemeForActiveInterfaceMode() }) },
     { id: 'config.export', name: 'config.export', description: '导出当前本地配置 envelope', priority: base + 8, execute: () => ({ payload: buildExportPayload(localStorage) }) },
     { id: 'config.import.preflight', name: 'config.import.preflight', description: '预检 Pylon 配置 envelope，不写入', priority: base + 9, execute: ({ args }) => preflightImportPayload(text(record(args).payload, 'payload')) },
   ]

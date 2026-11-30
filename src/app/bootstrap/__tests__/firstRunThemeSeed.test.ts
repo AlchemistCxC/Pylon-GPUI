@@ -10,8 +10,8 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { applyFirstRunThemeSeed } from '../firstRunThemeSeed.ts'
 import { useThemeStore } from '../../../domains/theme/themeStore.ts'
 import { useInterfaceModeStore } from '../../../domains/interface/interfaceModeStore.ts'
-import { DEFAULT_PRESETS } from '../../../domains/theme/presets/index.ts'
-import { filterPresetTheme } from '../../../domains/theme/presetReducer.ts'
+import { planModeDefaultForInterfaceMode } from '../../../domains/theme/zones/modeLandingPlan.ts'
+import { usePresentationPreferenceStore } from '../../../domains/presentation/presentationPreferenceStore.ts'
 import { THEME_SCHEMA_VERSION } from '../../../domains/theme/migration.ts'
 
 /**
@@ -19,6 +19,7 @@ import { THEME_SCHEMA_VERSION } from '../../../domains/theme/migration.ts'
  * persist writeBack 落盘，顺序颠倒会让「空存储」前提被 restore 自己写脏。
  */
 function restoreStores(): void {
+  usePresentationPreferenceStore.setState(usePresentationPreferenceStore.getInitialState(), true)
   useThemeStore.setState(useThemeStore.getInitialState(), true)
   useInterfaceModeStore.setState(useInterfaceModeStore.getInitialState(), true)
 }
@@ -34,23 +35,21 @@ describe('applyFirstRunThemeSeed', () => {
     expect(useInterfaceModeStore.getState().interfaceMode).toBe('terminal-like')
   })
 
-  it('空存储 ⇒ 主题值对拍终端默认预设（glass 值而非裸默认），pylon-theme 信封落盘', () => {
+  it('首启应用终端隐藏默认单的全量值、结构与样式身份，写入主题存档', () => {
+    usePresentationPreferenceStore.getState().setActiveProfileId('stale.profile')
     expect(applyFirstRunThemeSeed()).toBe(true)
-    // resetTheme 经 setGlobalPresetReducer('' , theme) 落地：对拍范围 = 预设域字段
-    // （filterPresetTheme 同款过滤）；sidebarWidth/rightWidth 等非预设域字段不来自预设。
-    const state = useThemeStore.getState() as unknown as Record<string, unknown>
-    const preset = filterPresetTheme(DEFAULT_PRESETS.terminal.theme) as Record<string, unknown>
-    const keys = Object.keys(preset)
-    expect(keys.length).toBeGreaterThan(0)
-    for (const key of keys) expect(state[key]).toBe(preset[key])
-    // 落盘信封：版本号随当前 schema；accent 直取 glass 值（裸默认是 #3b82f6）。
+    const plan = planModeDefaultForInterfaceMode('terminal-like')!
+    expect(useThemeStore.getState()).toMatchObject(plan.theme)
+    expect(usePresentationPreferenceStore.getState().activeProfileId).toBe('builtin.presentation.terminal-classic')
     const envelope = JSON.parse(localStorage.getItem('pylon-theme') ?? 'null') as {
       state: Record<string, unknown>
       version: number
     } | null
     expect(envelope).not.toBeNull()
     expect(envelope?.version).toBe(THEME_SCHEMA_VERSION)
-    expect(envelope?.state.accent).toBe('#6366f1')
+    expect(envelope?.state.accent).toBe(plan.theme.accent)
+    expect(envelope?.state.msgStyle).toBe(plan.theme.msgStyle)
+    expect(applyFirstRunThemeSeed()).toBe(false)
   })
 
   it('已有 pylon-theme ⇒ no-op：返回 false，两 store 状态零变化', () => {
@@ -60,8 +59,10 @@ describe('applyFirstRunThemeSeed', () => {
     )
     const themeBefore = useThemeStore.getState()
     const modeBefore = useInterfaceModeStore.getState()
+    const presentationBefore = usePresentationPreferenceStore.getState()
     expect(applyFirstRunThemeSeed()).toBe(false)
     expect(useThemeStore.getState()).toBe(themeBefore)
     expect(useInterfaceModeStore.getState()).toBe(modeBefore)
+    expect(usePresentationPreferenceStore.getState()).toBe(presentationBefore)
   })
 })

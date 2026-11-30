@@ -5,7 +5,7 @@
  *
  * 两条约束一起锁：
  * 1. **不显示**——预设菜单 chip 行与刀6 区域候选池里都找不到它们（列表/池仍各 5 条）；
- * 2. **重置落点**——`store.resetTheme` 回到「当前界面模式的默认预设」，未登记模式回落 `DEFAULTS`。
+ * 2. **重置落点**——界面切换与重置共用当前模式的隐藏默认引用表。
  */
 // #515 改写点登记（迁移自 defaultPresets.test.ts，React RTL → Solid）：
 // - RTL 导入改 @solidjs/testing-library；显式 afterEach(cleanup)；文件随 solid 测试惯例
@@ -17,12 +17,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_PRESETS,
   GLOBAL_PRESETS,
-  defaultPresetForInterfaceMode,
   fallbackPresetChip,
   presetsForInterfaceMode,
 } from '../domains/theme/presets/index.ts'
 import { PRESET_ZONES, deriveGlobalStatus, filterPresetTheme } from '../domains/theme/presetReducer.ts'
-import { THEME_PRESET_KEYS } from '../domains/theme/themeFieldDefs.ts'
+import { planModeDefaultForInterfaceMode } from '../domains/theme/zones/modeLandingPlan.ts'
 import { DEFAULTS } from '../domains/theme/themeDefaults.ts'
 import { ZONE_PRESET_POOL, effectivePresetTheme, pickZoneFields, zonePresetsFor } from '../domains/theme/zones/index.ts'
 import { useThemeStore } from '../domains/theme/themeStore.ts'
@@ -38,14 +37,7 @@ vi.mock('../components/settings/AgentRuntimePanel.solid.tsx', () => ({ default: 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => undefined) }))
 
 const GLASS = GLOBAL_PRESETS.find(preset => preset.name === 'glass')!
-/**
- * 终端契约字段（原「终端补全」层里的同一组字段；刀3 起该层已无）。
- * ★ #266 刀9：原第 3/4 项 `inputMode` / `inputVariant` 已随「固定命令行」删除
- *   （形态不再由预设区分）。
- * ★ #266 CC-18：`ccMarginX: 0` 进这一组 —— 终端默认与 GUI 默认在这一字段上**有意不同**
- *   （中控右零点改挂滚动条左缘后，0 = 中控右缘与滚动条左缘齐平）。本文件两处比对都以本表为准：
- *   `重置后 == GUI 默认 + 终端契约字段`（下方那条用例）与同处的 glass 切面过滤。
- */
+/** 相对 glass 的终端默认基础材料差异；最终落点还包括样式与中控材料。 */
 const TERMINAL_CONTRACT = {
   msgStyle: 'terminal',
   messageLayout: 'classic',
@@ -58,12 +50,6 @@ const DEFAULT_NAMES: string[] = [DEFAULT_PRESETS.gui.name, DEFAULT_PRESETS.termi
  * 「重置不写出厂预设」这条会变成永远绿——与测试顺序耦合的假测试。
  */
 const PRISTINE_PRESET_THEMES = structuredClone(GLOBAL_PRESETS.map(preset => effectivePresetTheme(preset)))
-
-/** 预设域字段快照（用于「重置 == 应用默认预设」的逐字段比对；标记另测）。 */
-function themeSnapshot(): Record<string, unknown> {
-  const state = useThemeStore.getState() as unknown as Record<string, unknown>
-  return Object.fromEntries(THEME_PRESET_KEYS.map(key => [key, state[key]]))
-}
 
 function withInterfaceMode(mode: string): void {
   useInterfaceModeStore.setState({ interfaceMode: mode })
@@ -138,64 +124,28 @@ describe('刀7 · 「重置主题」落点（#214）', () => {
     useInterfaceModeStore.setState({ interfaceMode: 'modern-gui' })
   })
 
-  it('modern-gui 模式：重置后 == 应用 GUI-默认预设（内容即 glass），且覆盖范围与原来一致', () => {
-    // 参照基准：直接应用 glass 全局预设
-    useThemeStore.getState().setGlobalPreset('glass', effectivePresetTheme(GLASS))
-    const appliedGlass = themeSnapshot()
-
-    resetStores()
-    withInterfaceMode('modern-gui')
-    useThemeStore.setState({ sidebarWidth: 333, accent: '#000000', chatBgImage: 'junk.png' })
-    useThemeStore.getState().resetTheme()
-
-    expect(themeSnapshot()).toEqual(appliedGlass)
-    // 覆盖范围未缩水：非预设域字段（归属工作区布局）也被打回默认
-    expect(useThemeStore.getState().sidebarWidth).toBe(DEFAULTS.sidebarWidth)
-    // 四区逐一切面确实等于 glass 的对应切面（按「可应用」白名单：rightWidth/sidebarWidth
-    // 归属工作区布局与右栏，任何预设路径都不写它们，glass 的这两条值本来就不落地）
-    const glassApplicable = filterPresetTheme(effectivePresetTheme(GLASS))
-    for (const zone of PRESET_ZONES) {
-      expect(pickZoneFields(useThemeStore.getState() as never, zone), `重置后 ${zone} 切面`).toMatchObject(pickZoneFields(glassApplicable, zone))
-    }
-  })
-
-  it('terminal-like 模式：重置后 == GUI 默认 + 终端契约字段', () => {
-    withInterfaceMode('modern-gui')
-    useThemeStore.getState().resetTheme()
-    const guiDefault = themeSnapshot()
-
-    withInterfaceMode('terminal-like')
-    useThemeStore.setState({ accent: '#000000', msgStyle: 'bubble' })
-    useThemeStore.getState().resetTheme()
-
-    expect(themeSnapshot()).toEqual({ ...guiDefault, ...TERMINAL_CONTRACT })
-    for (const [key, value] of Object.entries(TERMINAL_CONTRACT)) {
-      expect((useThemeStore.getState() as unknown as Record<string, unknown>)[key], key).toEqual(value)
-    }
-    // 且确实落在了 glass 的外观上（不是「只带契约字段的 DEFAULTS」——否则这条测试
-    // 在「重置忽略默认预设」的改坏下也能通过，等于没锁住终端那半）
-    for (const zone of PRESET_ZONES) {
-      // glass 侧先摘掉契约字段（那是终端默认要覆盖过去的那几个）
-      const glassSlice = Object.fromEntries(
-        Object.entries(pickZoneFields(filterPresetTheme(effectivePresetTheme(GLASS)), zone))
-          .filter(([key]) => !(key in TERMINAL_CONTRACT)),
-      )
-      expect(pickZoneFields(useThemeStore.getState() as never, zone), `终端重置后 ${zone} 切面`)
-        .toMatchObject(glassSlice)
-    }
-  })
+  for (const mode of ['modern-gui', 'terminal-like', 'tactical-blue']) {
+    it(`${mode} 重置覆盖现场值和布局，落回本模式全套默认`, () => {
+      withInterfaceMode(mode)
+      useThemeStore.setState({ sidebarWidth: 333, accent: '#000000', chatBgImage: 'junk.png' })
+      expect(resetThemeForActiveInterfaceMode()).toBe(true)
+      const plan = planModeDefaultForInterfaceMode(mode)!
+      expect(useThemeStore.getState()).toMatchObject(plan.theme)
+      expect(useThemeStore.getState().sidebarWidth).toBe(DEFAULTS.sidebarWidth)
+    })
+  }
 
   it('★ #266 CC-18：中控右零点挂滚动条 —— 终端默认落 0，GUI 默认与 6 条出厂条目不动', () => {
     // 1) 终端默认（本件唯一改动的落点）：右零点挂滚动条左缘 ⇒ 0 = 中控右缘与滚动条左缘齐平
     expect(DEFAULT_PRESETS.terminal.theme.ccMarginX).toBe(0)
     withInterfaceMode('terminal-like')
-    useThemeStore.getState().resetTheme()
+    expect(resetThemeForActiveInterfaceMode()).toBe(true)
     expect(useThemeStore.getState().ccMarginX).toBe(0)
 
     // 2) GUI-默认不含该键 ⇒ 生效值回落字段默认（本件未动 GUI 默认 ⇒ GUI 重置后仍 15）
     expect(DEFAULT_PRESETS.gui.theme.ccMarginX).toBeUndefined()
     withInterfaceMode('modern-gui')
-    useThemeStore.getState().resetTheme()
+    expect(resetThemeForActiveInterfaceMode()).toBe(true)
     expect(useThemeStore.getState().ccMarginX).toBe(DEFAULTS.ccMarginX)
 
     // 3) 出厂预设里已写的 6 处仍是 15（用户 2026-10-09：「那几个都不管」）—— 逐条点名，防漏防多
@@ -209,25 +159,16 @@ describe('刀7 · 「重置主题」落点（#214）', () => {
     for (const entry of carrying) expect(entry.value, entry.name).toBe(15)
   })
 
-  it('未登记模式（tactical-blue）：回落 DEFAULTS、不报错、不悬空', () => {
-    withInterfaceMode('tactical-blue')
-    expect(defaultPresetForInterfaceMode('tactical-blue')).toBeUndefined()
-    expect(defaultPresetForInterfaceMode('plugin-registered-unknown')).toBeUndefined()
-
-    useThemeStore.setState({ accent: '#000000', chatBg: '#000000' })
-    expect(() => useThemeStore.getState().resetTheme()).not.toThrow()
-
-    expect(useThemeStore.getState().accent).toBe(DEFAULTS.accent)
-    expect(useThemeStore.getState().chatBg).toBe(DEFAULTS.chatBg)
-    for (const zone of PRESET_ZONES) {
-      expect(useThemeStore.getState().appliedPreset[zone]).toBe('')
-      expect(useThemeStore.getState().custom[zone]).toBe(false)
-    }
+  it('未注册模式无法重置，保留用户现场', () => {
+    withInterfaceMode('plugin-unknown')
+    useThemeStore.setState({ accent: '#123456' })
+    expect(resetThemeForActiveInterfaceMode()).toBe(false)
+    expect(useThemeStore.getState().accent).toBe('#123456')
   })
 
   it('重置后四区标记不悬空：基准留空、custom 清零，且不亮「未知预设」兜底 chip', () => {
     withInterfaceMode('terminal-like')
-    useThemeStore.getState().resetTheme()
+    expect(resetThemeForActiveInterfaceMode()).toBe(true)
 
     for (const zone of PRESET_ZONES) {
       expect(useThemeStore.getState().appliedPreset[zone]).toBe('')
@@ -241,18 +182,16 @@ describe('刀7 · 「重置主题」落点（#214）', () => {
   it('铁律 1 不变：重置不修改任何出厂预设的内容', () => {
     for (const mode of ['modern-gui', 'terminal-like', 'tactical-blue']) {
       withInterfaceMode(mode)
-      useThemeStore.getState().resetTheme()
+      expect(resetThemeForActiveInterfaceMode()).toBe(true)
     }
     // 刀3：预设不再自带 theme ⇒ 比有效值视图（否则两边都是 undefined，这条守卫会变成永远绿）
     expect(GLOBAL_PRESETS.map(preset => effectivePresetTheme(preset))).toEqual(PRISTINE_PRESET_THEMES)
     expect(GLOBAL_PRESETS).toHaveLength(10)
   })
 
-  it('两条默认预设的形状：名字/标签/桶归属，且解析器按桶取', () => {
+  it('两条基础材料的名字、标签、桶与终端契约值', () => {
     expect(DEFAULT_PRESETS.gui).toMatchObject({ name: 'gui-default', label: 'GUI-默认预设', interfaceMode: 'gui' })
     expect(DEFAULT_PRESETS.terminal).toMatchObject({ name: 'terminal-default', label: '终端-默认预设', interfaceMode: 'terminal' })
-    expect(defaultPresetForInterfaceMode('modern-gui')).toBe(DEFAULT_PRESETS.gui)
-    expect(defaultPresetForInterfaceMode('terminal-like')).toBe(DEFAULT_PRESETS.terminal)
     // 终端默认 = glass 副本 + 契约（浅色那款；深色预设一条都不用）
     expect(DEFAULT_PRESETS.terminal.theme).toMatchObject({ ...effectivePresetTheme(GLASS), ...TERMINAL_CONTRACT })
   })
@@ -273,7 +212,6 @@ describe('刀7 §六 · 呈现方案写入不置 custom（#214）', () => {
   }
 
   it('★ 真实事务 resetThemeForActiveInterfaceMode：全空 + 无 custom + 兜底「自定义」chip 不渲染', () => {
-    // 事务必须真的生效——返回 false 时它连 resetTheme 都不跑，后面全是假绿
     expect(resetThemeForActiveInterfaceMode()).toBe(true)
 
     expect(deriveGlobalStatus(useThemeStore.getState())).toBe('')

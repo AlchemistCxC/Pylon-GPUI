@@ -116,9 +116,9 @@ pylon-cli [--json] [--timeout <ms>] <command> [positionals] [--key <value>] [--a
 
 ### 3.4 呈现风格与界面
 
-`presentation.list`、`presentation.inspect`、`presentation.apply`；`interface.tactical-blue.activate`（切换到可选的蓝调战术界面）。
+`interface.tactical-blue.activate` 切换到蓝调战术界面。
 
-呈现风格和消息渲染器保持正交：`presentation.apply` 修改视觉/交互 token。消息渲染引擎/Suite 的选择由设置中的 Renderer Suite 选择器（呈现偏好）管理，当前没有对应的 CLI 命令。
+切换模式或执行 `theme.reset` 时按模式默认单应用主题，Renderer Suite 的选择由设置中的渲染器选择器管理。
 
 ### 3.5 插件设置、主题与配置
 
@@ -131,7 +131,7 @@ pylon-cli [--json] [--timeout <ms>] <command> [positionals] [--key <value>] [--a
 | `theme.inspect` | — |
 | `theme.patch` | `zone`, `patch` |
 | `theme.reset-zone` | `zone` |
-| `theme.reset` | — |
+| `theme.reset` | 无参数。恢复当前模式的完整默认主题，返回 `{ reset: boolean }` 表示是否执行成功 |
 | `config.export` | —；返回 JSON payload |
 | `config.import.preflight` | `payload`；只预检，不写入 |
 
@@ -210,7 +210,7 @@ pylon-cli command list --executable true --json
 pylon-cli registry list --json
 pylon-cli command inspect file.text.read --json
 pylon-cli command exec file.text.read --args '{"sessionId":"sabc","path":"src/App.tsx"}' --json
-pylon-cli command exec presentation.apply --args '{"profileId":"builtin.presentation.console-glass"}'
+pylon-cli command exec theme.reset --json
 pylon-cli command exec layout.sidebar.set --args '{"collapsed":true}'
 pylon-cli command exec plugin-settings.set --args '{"pluginId":"gui.renderer","key":"density","value":"compact"}'
 ```

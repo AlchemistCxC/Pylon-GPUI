@@ -9,6 +9,10 @@ import { cleanup, fireEvent, screen, within } from '@solidjs/testing-library'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FakeInvoke } from '../../test/fakeInvoke'
 import { mountSettingsSheet } from '../../test/settingsSheetHarness.solid'
+import { useInterfaceModeStore } from '../../domains/interface/interfaceModeStore.ts'
+import { useWorkspaceStore } from '../../domains/workspace/workspaceStore.ts'
+import { useRuntimeStore } from '../../domains/runtime/runtimeStore.ts'
+import { useIdentityStore } from '../../domains/identity/identityStore.ts'
 import { useThemeStore } from '../../domains/theme/themeStore.ts'
 import { useCustomPresetStore } from '../../domains/theme/customPresetStore.ts'
 import { resetStores } from '../../test/resetStores.ts'
@@ -47,6 +51,49 @@ describe('Settings custom preset controls', () => {
 
   afterEach(async () => {
     cleanup()
+  })
+
+  it('区域组合分开应用消息样式与中控，允许另存为可恢复的整体快照', async () => {
+    useInterfaceModeStore.getState().setInterfaceMode('modern-gui')
+    mountSettingsSheet()
+    fireEvent.click(screen.getByRole('button', { name: /按区域组装/ }))
+    const style = screen.getByRole('combobox', { name: '组装·消息样式' })
+    const cc = screen.getByRole('combobox', { name: '组装·中控台' })
+    const before = useThemeStore.getState().chatFont
+    fireEvent.change(style, { target: { value: 'factory:solarized:chat:style' } })
+    fireEvent.change(cc, { target: { value: 'factory:glass:cc' } })
+    expect(useThemeStore.getState().chatFont).toBe(before)
+    fireEvent.click(screen.getByRole('button', { name: '应用组合' }))
+    const theme = useThemeStore.getState()
+    expect(theme.chatFont).toBe('mono')
+    expect(theme.appliedPreset.chat).toBe('factory:solarized:chat:style')
+    expect(theme.appliedPreset.cc).toBe('factory:glass:cc')
+    fireEvent.input(screen.getByPlaceholderText('自定义预设名称'), { target: { value: '组合一' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存当前' }))
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: '组合一' })).toBeEnabled())
+    useThemeStore.getState().setZoneField('chat', { chatFont: 'system' })
+    fireEvent.click(screen.getByRole('button', { name: '组合一' }))
+    await vi.waitFor(() => expect(useThemeStore.getState().chatFont).toBe('mono'))
+  })
+
+  it('中控预览与布局入口同处，进入编辑保留设置标签，目标缺席时可以查看预览', async () => {
+    const { ctx, id } = mountSettingsSheet({ domain: 'appearance', section: 'cc' })
+    const open = screen.getByRole('button', { name: '进入布局编辑器' })
+    expect(open).toBeDisabled()
+    const section = open.closest('.set-group') as HTMLElement
+    expect(within(section).getByText(/示意图/)).toBeInTheDocument()
+    expect(document.querySelector('.settings-preview-pane')).toBeNull()
+    const workspace = useWorkspaceStore.getState()
+    const target = workspace.openSheet({ kind: 'agent', title: 'A', agentId: 'peri' })!
+    workspace.focusSheet(id)
+    useIdentityStore.setState({ activeAgent: 'peri' })
+    useRuntimeStore.getState().setAgentStatus('peri', { agent: 'peri', status: 'connected' })
+    const ready = screen.getByRole('button', { name: '进入布局编辑器' })
+    expect(ready).toBeEnabled()
+    fireEvent.click(ready)
+    await vi.waitFor(() => expect(ctx.focusSheet).toHaveBeenCalledWith(target))
+    expect(useThemeStore.getState().ccEditMode).toBe(true)
+    expect(ctx.closeSheet).not.toHaveBeenCalled()
   })
 
   it('shows an explicit success status when overwrite completes', async () => {

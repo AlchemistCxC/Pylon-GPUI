@@ -10,8 +10,6 @@ import { clampCcHeight, ccMinHeightInputOf } from '../cc/ccHeightState.ts'
 import { THEME_SCHEMA_VERSION, alignThemeStructure, themeDomainMigrate } from './migration.ts'
 import { stashLegacyPresets } from './legacyPresetStash.ts'
 import { DEFAULTS } from './themeDefaults.ts'
-import { useInterfaceModeStore } from '../interface/interfaceModeStore.ts'
-import { defaultPresetForInterfaceMode } from './presets/index.ts'
 import { reportLegacyProfilePayload } from '../../app/bootstrap/hydrateIdentityAndWorkspace.ts'
 import {
   applyZonePresetReducer,
@@ -61,7 +59,6 @@ export type ThemeState = ThemeSettings & {
    * `'empty'` 空态再藏（只在空态再加一层，只能加、不能抵消）。写入因此**不认门**。
    */
   setCcHidden: (id: string, hidden: boolean, target: CcVisibilityTarget) => void
-  resetTheme: () => void
   /**
    * ★ #607 刀3a：**整份落点计划**的唯一写入口（切换界面模式 / 重置主题同走这条）。
    *
@@ -170,25 +167,6 @@ const themeKernel = createSolidStoreKernel<ThemeState>({
       ...markZoneCustom(state, 'cc'),
     }
   }),
-
-  resetTheme: () => {
-    recordSettingWrites('theme-reset', '*', Object.keys(DEFAULTS))
-    // ★ #607 刀3a：**重置主题的对外路径已换成 `applyLandingPlan`**（`resetThemeForActiveInterfaceMode`
-    //   走「本大类隐藏默认单」那条统一路径）。本动作仍是**首启种子**（`firstRunThemeSeed`，刀4 对齐）
-    //   与 `theme.reset` 命令的落点，暂时保留原样（刀3b/刀4 处置）。
-    // 刀7（#214）：重置落点 = **当前界面模式的默认预设**（GUI / 终端各一条，只存值不记基准）。
-    // 未登记模式（tactical-blue、插件未登记模式）没有默认预设 ⇒ 回落整份 DEFAULTS（不报错、不悬空）。
-    const target = defaultPresetForInterfaceMode(useInterfaceModeStore.getState().interfaceMode)
-    if (!target) {
-      themeKernel.setState(structuredClone(DEFAULTS))
-      return
-    }
-    // 覆盖范围与原来的「整份 DEFAULTS」逐字一致（含非预设域字段 sidebarWidth / rightWidth），
-    // 只把**预设域字段**换成默认预设的值；ccLayout 归一与 ccHeight 收敛沿用「应用预设」同一套算法。
-    // 名字传空串 = 沿用 resetZone 的「无基准」态：默认预设不进列表，若记名，预设行会因认不出它
-    // 而亮出兜底的「未知预设」chip——那正是刀6/07a 要避免的悬空。
-    themeKernel.setState({ ...structuredClone(DEFAULTS), ...setGlobalPresetReducer('', target.theme) })
-  },
 
   // ★ #607 刀3a：切换界面模式 / 重置主题的**唯一写入口**（计划由 zones/modeLandingPlan 纯算出）。
   applyLandingPlan: (plan, source = 'theme-reset') => {

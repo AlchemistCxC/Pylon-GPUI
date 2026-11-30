@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { WORKBENCH_CSS_VARIABLES } from '../../../domains/appearance/workbenchSkinContract.ts'
 import { getSkinSchema } from '../skinSchema.ts'
 import { SKIN_CSS_MAX_LENGTH, validateSkinDraft } from '../skinValidation.ts'
 import type { SkinDraft } from '../skinTypes.ts'
@@ -28,6 +29,31 @@ describe('Skin Draft 校验（S5-B）', () => {
       code: 'unknown-token',
     }))
   })
+
+  it('退役的中控字段与组件名在结构化皮肤中逐项报告 unknown-token', () => {
+    const keys = [
+      'sendVariant', 'inputShowPlaceholder', 'prismOnColor', 'pillText', 'cliLinePadding',
+      'cliContentOffsetY', 'inputMode', 'inputVariant', 'cliOverflowMode', 'footerLayout', 'inputMinHeight',
+    ]
+    const result = validateSkinDraft(makeDraft({
+      tokens: Object.fromEntries(keys.map(key => [key, 'legacy'])),
+      variants: { 'control-center': 'cli' },
+    }), schema)
+    expect(result.valid).toBe(false)
+    expect(result.issues.map(({ path, code }) => [path, code])).toEqual([
+      ...keys.map(key => [`tokens.${key}`, 'unknown-token']),
+      ['variants.control-center', 'unknown-token'],
+    ])
+  })
+
+  it.each(['--pill-text', '--prism-on-color', '--input-min-height', '--cc-bg', '--input-focus-border'])(
+    '退役变量 %s 已退出工作台契约，作用域 CSS 可保留带回退的引用',
+    variable => {
+      expect(WORKBENCH_CSS_VARIABLES).not.toContain(variable)
+      const css = `[data-pylon-component="message"] { color: var(${variable}, currentColor); }`
+      expect(validateSkinDraft(makeDraft({ css }), schema)).toEqual({ valid: true, issues: [] })
+    },
+  )
 
   it('number 类型错误与越界分别报错', () => {
     const badType = validateSkinDraft(makeDraft({ tokens: { transparency: '0.5' } }), schema)
