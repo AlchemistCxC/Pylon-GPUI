@@ -37,7 +37,19 @@ function diagnosticDataChars(data: unknown): number {
   }
 }
 
-// 非 error data 总字符量按 diagnostics 数组引用 memo（同 orphanActivityIdsMemo 的先例）：
+// Diagnostics that survive multiple ring evictions retain their data. Cache
+// their serialized size by immutable entry so an eviction only sizes new rows.
+const entrySizes = new WeakMap<WorkbenchProjectionDiagnostic, number>()
+function entryDataChars(entry: WorkbenchProjectionDiagnostic): number {
+  if (entry.data === undefined) return 0
+  const cached = entrySizes.get(entry)
+  if (cached !== undefined) return cached
+  const chars = diagnosticDataChars(entry.data)
+  entrySizes.set(entry, chars)
+  return chars
+}
+
+// 非 error data 总字符量按 diagnostics 数组引用 memo：
 // 无诊断事件时引用稳定 ⇒ O(1)；每次诊断事件重算一次 O(N)（N 被条目环钉在 ≤256）。
 const diagnosticsDataCharsMemo = new WeakMap<readonly WorkbenchProjectionDiagnostic[], number>()
 
@@ -46,13 +58,13 @@ function diagnosticsDataChars(diagnostics: readonly WorkbenchProjectionDiagnosti
   if (cached !== undefined) return cached
   let total = 0
   for (const entry of diagnostics) {
-    if (entry.level !== 'error' && entry.data !== undefined) total += diagnosticDataChars(entry.data)
+    if (entry.level !== 'error' && entry.data !== undefined) total += entryDataChars(entry)
   }
   diagnosticsDataCharsMemo.set(diagnostics, total)
   return total
 }
 
-export function addDiagnostic(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope, code: string, message: string, level: 'info' | 'warning' | 'error', data?: unknown): WorkbenchDocument {
+export function addDiagnostic(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope, code: string, message: string, level: 'info' | 'warning' | 'error', data?: unknown, draftTimeline = false): WorkbenchDocument {
   const failedTurn = code === 'turn.failed' || code === 'provider.error'
   const alreadyTerminal = TERMINAL_SESSION_STATUSES.has(document.session.status.toLowerCase())
   const transitionToError = failedTurn && !alreadyTerminal
@@ -62,34 +74,20 @@ export function addDiagnostic(document: WorkbenchDocument, envelope: WorkbenchEv
   // 最新事件。键带 message：event.unknown 的卡片标题取变体名（#405），不同 originalType
   // 的变体必须各自成卡，只折叠「同一形状的重复」；键带 level：info→warning 的升级证据
   // 不能被首条的 level 吞掉（审查轮 P2）。error 级恒追加。
-  let appended = false
-  let nextDiagnostics: WorkbenchProjectionDiagnostic[]
-  if (isError) {
-    nextDiagnostics = [...previous, { code, message, eventId: envelope.eventId, sequence: envelope.sequence, level, data }]
-    appended = true
+  const index = isError ? -1 : previous.findIndex(entry =>
+    entry.code === code && entry.message === message && entry.level === level)
+  const existing = previous[index]
+  const nextDiagnostics = previous.slice()
+  if (!existing) {
+    nextDiagnostics.push({ code, message, eventId: envelope.eventId, sequence: envelope.sequence, level, data })
   } else {
-    let merged = false
-    nextDiagnostics = previous.map(entry => {
-      if (merged || entry.level === 'error' || entry.code !== code || entry.message !== message || entry.level !== level) return entry
-      merged = true
-      // 恢复 data 时必须剥掉 dataOmitted——「标记 ⇒ 已摘除」是本形状的契约
-      // （审查轮 P1：合并携带旧标记会造出 data 与 dataOmitted 并存的违约态）。
-      if (data !== undefined && entry.dataOmitted !== undefined) {
-        const { dataOmitted: _dropped, ...restored } = entry
-        return { ...restored, count: (entry.count ?? 1) + 1, eventId: envelope.eventId, sequence: envelope.sequence, data }
-      }
-      return {
-        ...entry,
-        count: (entry.count ?? 1) + 1,
-        eventId: envelope.eventId,
-        sequence: envelope.sequence,
-        ...(data !== undefined ? { data } : {}),
-      }
-    })
-    if (!merged) {
-      nextDiagnostics = [...previous, { code, message, eventId: envelope.eventId, sequence: envelope.sequence, level, data }]
-      appended = true
+    const updated = {
+      ...existing, count: (existing.count ?? 1) + 1, eventId: envelope.eventId, sequence: envelope.sequence,
+      ...(data !== undefined ? { data } : {}),
     }
+    // A previously omitted payload returning clears the omission marker.
+    if (data !== undefined) delete updated.dataOmitted
+    nextDiagnostics[index] = updated
   }
   // 条目环：非 error 超 256 丢**最旧**（error 恒保留），单趟 filter 保持到达序——
   // 不做「error 前置重排」，那会打乱 error center 事实源的展示顺序（审查轮 P2）。
@@ -108,15 +106,12 @@ export function addDiagnostic(document: WorkbenchDocument, envelope: WorkbenchEv
   // 预算压到零（审查轮 P2）。环触发是超限 pathological 区的低频路径，O(N) 重算可接受。
   let budgeted = ringed
   const previousTotal = diagnosticsDataChars(previous)
-  const removedChars = appended || data === undefined ? 0 : (() => {
-    const old = previous.find(entry => entry.level !== 'error' && entry.code === code && entry.message === message && entry.level === level)
-    return old !== undefined ? diagnosticDataChars(old.data) : 0
-  })()
+  const removedChars = existing && data !== undefined ? entryDataChars(existing) : 0
   let total = ringed !== nextDiagnostics ? diagnosticsDataChars(ringed) : previousTotal - removedChars + diagnosticDataChars(data)
   if (total > DIAGNOSTICS_DATA_BUDGET_CHARS) {
     budgeted = ringed.map(entry => {
       if (total <= DIAGNOSTICS_DATA_BUDGET_CHARS || entry.level === 'error' || entry.data === undefined) return entry
-      total -= diagnosticDataChars(entry.data)
+      total -= entryDataChars(entry)
       return entry.dataOmitted === undefined ? { ...entry, data: undefined, dataOmitted: true } : entry
     })
     diagnosticsDataCharsMemo.delete(previous)
@@ -129,7 +124,7 @@ export function addDiagnostic(document: WorkbenchDocument, envelope: WorkbenchEv
       session: { ...document.session, status: 'error' },
     } : {}),
     diagnostics: budgeted,
-    timeline: updateTimeline(document.timeline, envelope.eventId, { status: level, summary: message }),
+    timeline: updateTimeline(document.timeline, envelope.eventId, { status: level, summary: message }, draftTimeline),
   }
 }
 

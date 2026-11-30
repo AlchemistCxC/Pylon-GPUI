@@ -8,7 +8,7 @@
 import { coalesceAdjacentDisplayTextParts, coalesceAdjacentReasoningParts, createUnknownContentPart, parseContentPart, type ContentPart } from './content/contentPartSchema.ts'
 import { applyGoalEvents, applyPlanEvent, normalizeGoalSnapshot } from './plan/goalModel.ts'
 import { applyLifecycleEvent, normalizeNormalizedError } from './lifecycle/lifecycleModel.ts'
-import { reduceInteraction, redactInteractionEvent } from './interactionProjection.ts'
+import { createReplayInteractions, reduceInteraction, redactInteractionEvent, type ReplayInteractions } from './interactionProjection.ts'
 import { isActivityStatus } from './events/workbenchEventSchema.ts'
 import type {
   ActivityEvent,
@@ -52,11 +52,18 @@ function coverageSpanOf(envelope: WorkbenchEventEnvelope): readonly [number, num
  * ⊆ 已应用行）不可达，见审核 P2-1。
  */
 function isSpanCovered(ranges: readonly (readonly [number, number])[], start: number, end: number): boolean {
-  for (const [from, to] of ranges) {
-    if (from > start) return false
-    if (end <= to) return true
+  const tail = ranges.at(-1)
+  if (!tail) return false
+  if (start >= tail[0]) return end <= tail[1]
+  let low = 0
+  let high = ranges.length - 1
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    if (ranges[middle]![1] < start) low = middle + 1
+    else high = middle
   }
-  return false
+  const [from, to] = ranges[low]!
+  return from <= start && end <= to
 }
 
 /** 并入一个区间并保持升序不重叠（吸收接触/重叠区间）。 */
@@ -93,6 +100,15 @@ function mergeCoverage(ranges: readonly (readonly [number, number])[], start: nu
  * 逐字一致：升序、不重叠、相邻即吸收（`to < low-1` 前缀保留、`from <= high+1` 吸收）。
  */
 function mergeCoverageInPlace(ranges: [number, number][], start: number, end: number): void {
+  const tail = ranges.at(-1)
+  if (!tail || start > tail[1] + 1) {
+    ranges.push([start, end])
+    return
+  }
+  if (start >= tail[0]) {
+    tail[1] = Math.max(tail[1], end)
+    return
+  }
   let first = 0
   while (first < ranges.length && ranges[first]![1] < start - 1) first++
   let low = start
@@ -239,6 +255,20 @@ export function projectWorkbench(
   // 公共形状 readonly string[] 不变；单事件 live 路径仍走 reduceWorkbenchEvent。
   const applied = new Set(initial.appliedEventIds)
   const appliedEventIds = [...initial.appliedEventIds]
+  // A diagnostic normally patches only the just-appended row. Archived journals
+  // may reuse ids across distinct coverage spans: keep the full update for those.
+  // Index only ids that this page actually needs to patch.
+  const seenDiagnosticIds = new Map<string, boolean>()
+  for (const { event, eventId } of sorted) {
+    if (event.type === 'diagnostic.notice' || event.type === 'diagnostic.updated' || event.type === 'event.unknown') {
+      seenDiagnosticIds.set(eventId, false)
+    }
+  }
+  if (seenDiagnosticIds.size) {
+    for (const entry of initial.timeline) {
+      if (seenDiagnosticIds.has(entry.eventId)) seenDiagnosticIds.set(entry.eventId, true)
+    }
+  }
   // #205：批量路径取得工作数组所有权——timeline 只在入口复制一次，之后就地追加；
   // 覆盖区间首用时复制一次，之后就地并入。两者都把「逐事件整数组复制」的
   // Θ(N²)/Θ(N·R) 降到摊销 Θ(N)。对外暴露前统一冻结（与改造前形状一致）。
@@ -251,25 +281,16 @@ export function projectWorkbench(
   // #409：activities 与 timeline 同据——入口复制一次取得批内所有权（initial 可能来自
   // 外部 initialDocument），此后追加/替换就地发生在本拷贝上。
   const ownedActivities = [...initial.activities]
-  const context: {
-    toolSequences: number[]
-    textBoundarySequences: number[]
-    terminalSessionSequences: number[]
-    draft: boolean
-    activityIds: Map<string, number>
-    activityIndexSize: number
-    hasParentActivities: boolean
-  } = {
+  const context: ProjectionContext = {
     toolSequences: [],
     textBoundarySequences: [],
     terminalSessionSequences: [],
     // #234：批量路径独占本轮的中间数组（timeline 已在入口复制、中间文档一律丢弃），
     // 故允许归约器就地改尾条/数组，免掉每事件 O(T) 的整表复制。
     draft: true,
-    // #409：入口建一次 id→下标索引；此后由主循环随追加增量补录。
+    canPatchDiagnosticTail: false,
+    // 入口建一次 id→下标索引；upsert 在追加节点时补录。
     activityIds: new Map(ownedActivities.map((activity, index) => [activity.id, index])),
-    activityIndexSize: ownedActivities.length,
-    hasParentActivities: ownedActivities.some(activity => activity.parentId !== undefined),
   }
   let indexedEntries = 0
   const indexTimeline = (entries: readonly WorkbenchTimelineEntry[], from: number): void => {
@@ -280,9 +301,6 @@ export function projectWorkbench(
       if (isTerminalSessionEntry(entry)) context.terminalSessionSequences.push(entry.sequence)
     }
   }
-  let orphanActivities: readonly WorkbenchActivityNode[] | undefined
-  // #234：可变集合——按尾部增量补齐 id（见下方循环里的不变式说明），不再每事件整集合重建。
-  let orphanIds: Set<string> | undefined
   let document: WorkbenchDocument = { ...initial, activities: ownedActivities }
   for (const envelope of sorted) {
     // #81 L2：与 reduceWorkbenchEvent 同一幂等判据（journal 信封按区间覆盖，
@@ -296,6 +314,10 @@ export function projectWorkbench(
       if (applied.has(envelope.eventId)) continue
       applied.add(envelope.eventId)
       appliedEventIds.push(envelope.eventId)
+    }
+    if (seenDiagnosticIds.size) {
+      context.canPatchDiagnosticTail = seenDiagnosticIds.get(envelope.eventId) === false
+      if (context.canPatchDiagnosticTail) seenDiagnosticIds.set(envelope.eventId, true)
     }
     // SAFETY: 同上一处——redactInteractionEvent 保形，结果仍是同一 event.type 的 WorkbenchEventEnvelope。
     const effective: WorkbenchEventEnvelope = envelope.event.type.startsWith('interaction.')
@@ -349,45 +371,19 @@ export function projectWorkbench(
     }
     indexTimeline(timeline, indexedEntries)
     indexedEntries = timeline.length
-    // orphan 是 (activities id 集合, parentId) 的纯函数：activities 数组同一引用 ⇒ id 未变
-    // ⇒ 上轮结果仍然成立，免掉每事件重建 Set（归约器不读 orphan，故与逐事件刷新等价）。
-    //
-    // #234：**重建整集合本身是 Θ(N·A)**——tool 事件每拍都替换 activities 数组引用（upsert
-    // 出新数组），于是每事件都 `new Set(activities.map(...))`。实测这就是 tool 密集折叠
-    // 47.9% 的 CPU（CPU profile，12,000 卡 = 36,000 事件）。改为**增量补齐尾部新增的 id**：
-    // 不变式 = `orphanIds` 恰是 `orphanActivities` 前 `orphanIds.size` 个元素的 id 集合，
-    // 且 activities **只在尾部增长**。该不变式由两个生产者保证：
-    // `upsertActivity` 新节点追加在末尾、按 id 命中时原位替换（id 与位置都不变）；
-    // `refreshOrphans` 保序保长。长度回退时才退回整集合重建（防御，不是热路径）。
-    // #409：upsert 就地替换/追加后数组引用可以不变，孤儿集合的门改按「引用或长度」——
-    // 引用变=整集合换新（refreshOrphans 克隆），长度变=尾部追加了新 id；两者都要补录。
-    if (next.activities !== orphanActivities || next.activities.length !== (orphanIds?.size ?? 0)) {
-      if (orphanIds === undefined || next.activities.length < orphanIds.size) {
-        orphanIds = new Set(next.activities.map(activity => activity.id))
-      } else {
-        for (let index = orphanIds.size; index < next.activities.length; index += 1) {
-          orphanIds.add(next.activities[index]!.id)
-        }
-      }
-      orphanActivities = next.activities
-    }
-    // #409：文档里不存在带 parentId 的活动时，refreshOrphans 的探测恒「无需工作」
-    // 恒等返回——整跳这次 O(A) 扫描（upsert 在引入首个 parentId 时置位）。
-    document = context.hasParentActivities ? refreshOrphans(next, orphanIds) : next
-    // #409：activity id→下标索引随追加补录（原位替换不改序，无需动作）。
-    if (document.activities.length > context.activityIndexSize) {
-      for (let index = context.activityIndexSize; index < document.activities.length; index += 1) {
-        context.activityIds.set(document.activities[index]!.id, index)
-      }
-      context.activityIndexSize = document.activities.length
-    }
+    document = next
   }
+  // Orphan flags are a projection of the final id set. No intermediate document
+  // escapes a replay. An entirely deduplicated page preserves its input flags.
+  if (timeline.length > initial.timeline.length) document = refreshOrphans(document, context.activityIds)
   const finalRanges = ranges ?? initial.appliedRanges.map(range => [range[0], range[1]] as [number, number])
+  for (const range of finalRanges) Object.freeze(range)
   return {
     document: {
       ...document,
-      appliedEventIds: Object.freeze([...appliedEventIds]),
-      appliedRanges: Object.freeze(finalRanges.map(range => Object.freeze([range[0], range[1]]) as readonly [number, number])),
+      ...(context.interactions?.changed ? { interactions: Array.from(context.interactions.ordered.values()) } : {}),
+      appliedEventIds: Object.freeze(appliedEventIds),
+      appliedRanges: Object.freeze(finalRanges),
     },
     diagnostics: document.diagnostics,
   }
@@ -400,14 +396,14 @@ export function projectWorkbench(
  */
 interface ProjectionContext {
   /** kind==='tool' 的条目 sequence（见 `hasToolBetween`）。 */
-  readonly toolSequences: readonly number[]
+  toolSequences: number[]
   /** 文本流边界条目 sequence（见 `textStreamContinues`）。 */
-  readonly textBoundarySequences: readonly number[]
+  textBoundarySequences: number[]
   /** 终态 session 条目 sequence（见 `terminalSessionSequence`）。 */
-  readonly terminalSessionSequences: readonly number[]
+  terminalSessionSequences: number[]
   /**
    * #234：**批量路径的草稿所有权**。置位时归约器可以就地把改动写进传入文档的数组
-   * （`timeline` / `activities` / `diagnostics`），因为这些数组由 `projectWorkbench`
+   * （`timeline` / `activities`），因为这些数组由 `projectWorkbench`
    * 独占、中间文档一律丢弃。
    *
    * 为什么需要：`updateTimeline` 是 `items.map(...)`——**每事件整表复制一次**。tool 与
@@ -416,16 +412,15 @@ interface ProjectionContext {
    * 单次折叠 2.7s、24,000 事件 19s）。live 路径不传本字段，语义与形状**一字不变**。
    */
   readonly draft?: boolean
+  canPatchDiagnosticTail: boolean
+  messages?: ReplayMessageRows
+  interactions?: ReplayInteractions | null
   /**
    * #409：activity id → 数组下标。activities 只尾部追加 / 原位替换（upsert），
    * 序与位置稳定 ⇒ 索引可跨事件增量维护，归约器的 `activities.find`（每 tool/
    * activity 事件 O(A)）降为 O(1)。批量路径独占；单事件路径不传（回退线性）。
    */
   readonly activityIds: Map<string, number>
-  /** #409：索引已覆盖的 activities 前缀长度（追加后由主循环补录）。 */
-  activityIndexSize: number
-  /** #409：是否出现过带 parentId 的活动——没有时 refreshOrphans 恒等返回，可整跳。 */
-  hasParentActivities: boolean
 }
 
 function reduceSemanticEvent(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope, context?: ProjectionContext): WorkbenchDocument {
@@ -453,7 +448,8 @@ function reduceSemanticEvent(document: WorkbenchDocument, envelope: WorkbenchEve
     case 'interaction.requested':
     case 'interaction.resolved':
     case 'interaction.expired':
-      return reduceInteraction(document, envelope, event)
+      if (context && context.interactions === undefined) context.interactions = createReplayInteractions(document.interactions)
+      return reduceInteraction(document, envelope, event, context?.interactions)
     case 'usage.updated':
     case 'budget.warning':
       return reduceUsage(document, envelope, event)
@@ -473,7 +469,7 @@ function reduceSemanticEvent(document: WorkbenchDocument, envelope: WorkbenchEve
       return reduceLifecycle(document, event)
     case 'diagnostic.updated':
     case 'diagnostic.notice':
-      return reduceDiagnostic(document, envelope, event)
+      return reduceDiagnostic(document, envelope, event, context)
     case 'session.started':
     case 'session.commands-updated':
     case 'session.config-updated':
@@ -491,7 +487,7 @@ function reduceSemanticEvent(document: WorkbenchDocument, envelope: WorkbenchEve
       return reduceExtension(document, envelope, event)
     case 'event.unknown':
       // #405：卡片标题给变体名（可读一行），原始载荷仍留在「事件详情」里（诊断携带 event）。
-      return addDiagnostic(document, envelope, 'event.unknown', `未识别的 ${event.originalType} 事件`, 'warning', event)
+      return addDiagnostic(document, envelope, 'event.unknown', `未识别的 ${event.originalType} 事件`, 'warning', event, context?.canPatchDiagnosticTail)
     default:
       // assist.* 等未接 slice 的事件：只保留 timeline 条目，不产生副作用
       return document
@@ -522,7 +518,7 @@ function foldIntoSealedSegmentOrDrop(
     readonly continues: boolean
     readonly blockedByToolBoundary: boolean
     readonly fenceRequiresContinues: boolean
-    readonly terminalIndex?: readonly number[]
+    readonly context?: ProjectionContext
     readonly content: string
     readonly parts: readonly ContentPart[]
     readonly coalesceParts: (parts: readonly ContentPart[]) => readonly ContentPart[]
@@ -535,13 +531,12 @@ function foldIntoSealedSegmentOrDrop(
   // sequence-ordered replay; the terminal state itself (running/duration) is
   // not resurrected.
   if (params.deltaOnly && params.continues
-    && envelope.sequence < Math.max(previous.sequence, terminalSessionSequence(document, params.terminalIndex))) {
-    const folded: WorkbenchMessage[] = [...document.messages.slice(0, -1), freezeDeepSnapshot({
+    && envelope.sequence < Math.max(previous.sequence, terminalSessionSequence(document, params.context?.terminalSessionSequences))) {
+    return writeMessage(document, document.messages.length - 1, freezeDeepSnapshot({
       ...previous,
       content: previous.content + params.content,
       parts: params.coalesceParts([...previous.parts, ...params.parts]),
-    })]
-    return { ...document, messages: folded }
+    }), params.context)
   }
   // A terminal segment is an absorption fence. A late delta may only start a
   // new visible segment when the provider supplies an explicit, different
@@ -581,7 +576,7 @@ function reduceMessage(document: WorkbenchDocument, envelope: WorkbenchEventEnve
     if (role === 'user' && (event.type === 'message.started' || event.type === 'message.delta' || (event.type === 'message.completed' && userTurnInProgress))) document = { ...document, session: { ...document.session, status: 'running', stopReason: undefined } }
     else if ((role !== 'user' || event.type === 'message.completed') && !journalEarlierThanFence) return addLateEventDiagnostic(document, envelope, 'late assistant event ignored after terminal fence')
   }
-  document = settleSupersededRunningMessages(document, role)
+  document = settleSupersededRunningMessages(document, role, context)
   const parts = event.parts ?? []
   const content = textFromParts(parts)
   const previous = document.messages.at(-1)
@@ -593,7 +588,7 @@ function reduceMessage(document: WorkbenchDocument, envelope: WorkbenchEventEnve
   // 发送队列（#155 T2 重建升级日的常态场景）。
   const importedHistory = envelope.provenance.origin === 'recovery-import'
   if (terminal && content.length === 0) {
-    return settleTextSegment(document, envelope, role)
+    return settleTextSegment(document, envelope, role, context)
   }
   // ACP providers are allowed to omit message identity. Adjacent chunks of the
   // same role still belong to one stream; some providers also rotate messageId
@@ -619,15 +614,12 @@ function reduceMessage(document: WorkbenchDocument, envelope: WorkbenchEventEnve
     // or after the debounced optimistic append. Replacement at the optimistic
     // position also repairs journals where assistant chunks won that race.
     if (incomingOptimistic) return document
-    return {
-      ...document,
-      messages: document.messages.map((message, index) => index === duplicateIndex ? freezeDeepSnapshot({
-        ...messageIdentityFor(envelope), role: 'user', content, parts,
-        identity: envelope.identity, source: envelope.source,
-        sequence: envelope.sequence, running: !terminal && !importedHistory,
-        time: envelope.occurredAt ?? envelope.recordedAt,
-      } as WorkbenchMessage) : message),
-    }
+    return writeMessage(document, duplicateIndex, freezeDeepSnapshot({
+      ...messageIdentityFor(envelope), role: 'user', content, parts,
+      identity: envelope.identity, source: envelope.source,
+      sequence: envelope.sequence, running: !terminal && !importedHistory,
+      time: envelope.occurredAt ?? envelope.recordedAt,
+    } as WorkbenchMessage), context)
   }
   if (!terminal && !startsNewSegment && previous && previous.role === role) {
     const sealedOutcome = foldIntoSealedSegmentOrDrop(document, envelope, previous, {
@@ -635,7 +627,7 @@ function reduceMessage(document: WorkbenchDocument, envelope: WorkbenchEventEnve
       continues: textStreamContinues(document, previous, envelope, context?.textBoundarySequences),
       blockedByToolBoundary: false,
       fenceRequiresContinues: true,
-      terminalIndex: context?.terminalSessionSequences,
+      context,
       content,
       parts,
       coalesceParts: coalesceAdjacentDisplayTextParts,
@@ -647,10 +639,21 @@ function reduceMessage(document: WorkbenchDocument, envelope: WorkbenchEventEnve
   // canonical refresh re-orders the journal.
   const outOfOrder = dropOutOfOrderAppend(document, envelope, previous, append, false)
   if (outOfOrder !== undefined) return outOfOrder
-  const messages = append
-    ? [...document.messages.slice(0, -1), freezeDeepSnapshot({ ...previous!, content: previous!.content + content, parts: coalesceAdjacentDisplayTextParts([...previous!.parts, ...parts]), identity: Object.keys(envelope.identity).length > 0 ? envelope.identity : previous!.identity, sequence: envelope.sequence, running: !terminal && !importedHistory })]
-    : [...document.messages, freezeDeepSnapshot({ ...messageIdentityFor(envelope), role: role as WorkbenchMessage['role'], content, parts: coalesceAdjacentDisplayTextParts(parts), identity: envelope.identity, source: envelope.source, sequence: envelope.sequence, running: !terminal && !importedHistory, time: envelope.occurredAt ?? envelope.recordedAt, ...(incomingOptimistic ? { optimistic: true } : {}) } as WorkbenchMessage)]
-  return { ...document, messages }
+  const message: WorkbenchMessage = append && previous ? {
+    ...previous,
+    content: previous.content + content,
+    parts: coalesceAdjacentDisplayTextParts([...previous.parts, ...parts]),
+    identity: Object.keys(envelope.identity).length > 0 ? envelope.identity : previous.identity,
+    sequence: envelope.sequence,
+    running: !terminal && !importedHistory,
+  } : {
+    ...messageIdentityFor(envelope), role, content, parts: coalesceAdjacentDisplayTextParts(parts),
+    identity: envelope.identity, source: envelope.source, sequence: envelope.sequence,
+    running: !terminal && !importedHistory, time: envelope.occurredAt ?? envelope.recordedAt,
+    ...(incomingOptimistic ? { optimistic: true } : {}),
+  }
+  const index = append ? document.messages.length - 1 : document.messages.length
+  return writeMessage(document, index, freezeDeepSnapshot(message), context)
 }
 
 function reduceReasoning(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope, event: WorkbenchSemanticEvent & { type: 'reasoning.delta' | 'reasoning.completed' | 'reasoning.redacted' }, context?: ProjectionContext): WorkbenchDocument {
@@ -661,14 +664,14 @@ function reduceReasoning(document: WorkbenchDocument, envelope: WorkbenchEventEn
       return addLateEventDiagnostic(document, envelope, 'late reasoning event ignored after terminal fence')
     }
   }
-  document = settleSupersededRunningMessages(document, 'reasoning')
+  document = settleSupersededRunningMessages(document, 'reasoning', context)
   const parts = event.parts ?? []
   // C01：redacted 时正文不保留原文（D06——raw 不进入 projection），只保留安全占位。
   const redacted = event.type === 'reasoning.redacted'
   const reasoningParts = redacted ? parts : coalesceAdjacentReasoningParts(parts)
   const content = redacted ? '' : textFromParts(reasoningParts)
   if (event.type === 'reasoning.completed' && content.length === 0) {
-    return settleReasoningSegment(document, envelope)
+    return settleReasoningSegment(document, envelope, context)
   }
   const previous = document.messages.at(-1)
   // Keep replay/live/restart projection aligned with chunkMerge: provider messageId is
@@ -697,7 +700,7 @@ function reduceReasoning(document: WorkbenchDocument, envelope: WorkbenchEventEn
         redacted: true,
         ...(event.reason !== undefined ? { redactedReason: event.reason } : {}),
       })
-      return { ...document, messages: [...document.messages.slice(0, -1), secured] }
+      return writeMessage(document, document.messages.length - 1, secured, context)
     }
     return document
   }
@@ -711,7 +714,7 @@ function reduceReasoning(document: WorkbenchDocument, envelope: WorkbenchEventEn
       continues: textStreamContinues(document, previous, envelope, context?.textBoundarySequences),
       blockedByToolBoundary: hasToolBoundary,
       fenceRequiresContinues: false,
-      terminalIndex: context?.terminalSessionSequences,
+      context,
       content,
       parts: reasoningParts,
       coalesceParts: coalesceAdjacentReasoningParts,
@@ -757,7 +760,7 @@ function reduceReasoning(document: WorkbenchDocument, envelope: WorkbenchEventEn
         ...(redacted ? { redacted: true } : {}),
         ...(event.reason !== undefined ? { redactedReason: event.reason } : {}),
       })
-  return { ...document, messages: append ? [...document.messages.slice(0, -1), message] : [...document.messages, message] }
+  return writeMessage(document, append ? document.messages.length - 1 : document.messages.length, message, context)
 }
 
 function reduceTool(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope, event: ToolEvent, context?: ProjectionContext): WorkbenchDocument {
@@ -773,7 +776,7 @@ function reduceTool(document: WorkbenchDocument, envelope: WorkbenchEventEnvelop
   // #409：O(A) find → 索引 O(1)（批量路径）；单事件路径回退线性。
   const previous = previousActivityOf(document, id, 'tool', context)
   if (!previous) {
-    document = settleSupersededRunningMessages(document)
+    document = settleSupersededRunningMessages(document, undefined, context)
     document = { ...document, timeline: updateTimeline(document.timeline, envelope.eventId, { streamBoundary: true }, context?.draft === true) }
   }
   const node: WorkbenchActivityNode = {
@@ -1186,7 +1189,7 @@ function reduceLifecycle(document: WorkbenchDocument, event: LifecycleEvent): Wo
  * - 全部 notice 仍进 diagnostics 时间线（历史事实不删）；
  * - turn.failed/provider.error 保持 A04 语义：收敛 running 消息并置 error 状态。
  */
-function reduceDiagnostic(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope, event: DiagnosticEvent): WorkbenchDocument {
+function reduceDiagnostic(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope, event: DiagnosticEvent, context?: ProjectionContext): WorkbenchDocument {
   const level = event.level ?? 'info'
   const message = event.message ?? 'diagnostic event'
   const code = event.code ?? 'diagnostic.notice'
@@ -1196,46 +1199,28 @@ function reduceDiagnostic(document: WorkbenchDocument, envelope: WorkbenchEventE
         return normalized ? { ...document, systemErrors: [...document.systemErrors, normalized] } : document
       })()
     : document
-  return addDiagnostic(withError, envelope, code, message, level, event)
+  return addDiagnostic(withError, envelope, code, message, level, event, context?.canPatchDiagnosticTail)
 }
 
-// #204③：orphan 判据的 id 集合按 activities 数组引用缓存——delta 帧不改 activities，
-// 引用跨帧稳定 ⇒ 单事件路径 O(1) 命中，免每帧重建 Set（与批量路径按数组同一性
-// 缓存的短路同构；数组被替换（增删/更新节点）时必然 miss 并重建）。
-const orphanActivityIdsMemo = new WeakMap<readonly WorkbenchActivityNode[], ReadonlySet<string>>()
+// Live frames normally share one immutable activity list. Once checked, only a
+// changed list needs validation. The WeakSet never retains the list or an id index.
+const checkedOrphans = new WeakSet<readonly WorkbenchActivityNode[]>()
 
-function orphanActivityIdsOf(activities: readonly WorkbenchActivityNode[]): ReadonlySet<string> {
-  const cached = orphanActivityIdsMemo.get(activities)
-  if (cached) return cached
-  const ids = new Set(activities.map(activity => activity.id))
-  orphanActivityIdsMemo.set(activities, ids)
-  return ids
-}
-
-function refreshOrphans(document: WorkbenchDocument, providedIds?: ReadonlySet<string>): WorkbenchDocument {
-  // P57 S2-R1a：仅当某个带 parentId 的 activity 的 orphan 值实际变化时才克隆该节点；
-  // 没有任何变化时恒等返回输入 document。此前每个带 parentId 的节点无条件克隆，
-  // 恒产生新 activities 数组，放大了 freezeDeepSnapshot 每事件的全量深拷贝。
-  // #205：调用方已知 id 集合（如批量路径按 activities 数组同一性缓存）时可免重建。
-  //
-  // #234：**先探测、后分配**。原实现每事件都 `activities.map(...)` 一次——即使一个 orphan
-  // 都没改，也先分配一条与 activities 等长的新数组再丢掉。CPU profile 显示这条 map 占
-  // tool 密集折叠 21.8% 的 CPU。探测循环只读一个字段、不分配，代价远低于分配+写入。
-  const ids = providedIds ?? orphanActivityIdsOf(document.activities)
-  let needsWork = false
-  for (const activity of document.activities) {
-    if (activity.parentId === undefined) continue
-    if (activity.orphan !== !ids.has(activity.parentId)) { needsWork = true; break }
-  }
-  if (!needsWork) return document
-  const activities = document.activities.map(activity => {
-    if (!activity.parentId) return activity
+function refreshOrphans(document: WorkbenchDocument, knownIds?: Pick<ReadonlySet<string>, 'has'>): WorkbenchDocument {
+  if (checkedOrphans.has(document.activities)) return document
+  let ids = knownIds
+  let changed: WorkbenchActivityNode[] | undefined
+  for (let index = 0; index < document.activities.length; index++) {
+    const activity = document.activities[index]!
+    if (!activity.parentId) continue
+    ids ??= new Set(document.activities.map(node => node.id))
     const orphan = !ids.has(activity.parentId)
-    if (activity.orphan === orphan) return activity
-    return freezeDeepSnapshot({ ...activity, orphan })
-  })
-  // 走到这里说明探测已命中至少一个 orphan 变化 ⇒ 新数组必然与输入不同，无需再记 changed。
-  return { ...document, activities }
+    if (activity.orphan === orphan) continue
+    changed ??= document.activities.slice()
+    changed[index] = freezeDeepSnapshot({ ...activity, orphan })
+  }
+  checkedOrphans.add(changed ?? document.activities)
+  return changed ? { ...document, activities: changed } : document
 }
 
 function insertBySequence<T extends { sequence: number }>(items: readonly T[], item: T): T[] {
@@ -1312,17 +1297,15 @@ function previousActivityOf(
     const candidate = document.activities[index]
     return candidate !== undefined && candidate.id === id && candidate.kind === kind ? candidate : undefined
   }
-  return document.activities.find(node => node.id === id && node.kind === kind)
+  return context ? undefined : document.activities.find(node => node.id === id && node.kind === kind)
 }
 
 /**
  * #409：upsert 接批量路径 context——索引 O(1) 定位 + draft 就地写（替换与追加都不再
  * 整表复制）。原位语义与 #234 的 updateTimeline draft 同据：批内中间数组独占，就地写
  * 只动本轮独占的数组；对外形状（不可变 readonly 数组）不变，单事件路径逐字保留原实现。
- * 就地引入 parentId 时置位 context.hasParentActivities（孤儿刷新的跳过门）。
  */
 function upsertActivity(items: readonly WorkbenchActivityNode[], next: WorkbenchActivityNode, context?: ProjectionContext): readonly WorkbenchActivityNode[] {
-  if (context && next.parentId !== undefined) context.hasParentActivities = true
   const inPlace = context?.draft === true && !Object.isFrozen(items)
   const replaceAt = (index: number): readonly WorkbenchActivityNode[] => {
     const existing = items[index]!
@@ -1339,8 +1322,9 @@ function upsertActivity(items: readonly WorkbenchActivityNode[], next: Workbench
     // 索引命中即定位置换（下标由主循环保证与 id 同步；id 冲突不存在——upsert 按 id 唯一）
     return replaceAt(indexed)
   }
-  const index = items.findIndex(item => item.id === next.id)
+  const index = context ? -1 : items.findIndex(item => item.id === next.id)
   if (index < 0) {
+    context?.activityIds.set(next.id, items.length)
     if (inPlace) {
       // SAFETY: 同上——批内独占的未冻结数组，追加就地发生。
       ;(items as unknown as WorkbenchActivityNode[]).push(next)
@@ -1359,17 +1343,73 @@ function providerIdentityKey(identity: WorkbenchEventEnvelope['identity']): stri
   return identity.messageId || identity.turnId || identity.toolCallId || identity.taskId || identity.interactionId || ''
 }
 
+// Known upper bound on running roles in a published row array. null means
+// every row is settled. Arbitrary restored snapshots are checked on first use.
+const runningRole = new WeakMap<readonly WorkbenchMessage[], WorkbenchMessage['role'] | null>()
+
+interface ReplayMessageRows {
+  readonly source: readonly WorkbenchMessage[]
+  readonly rows: WorkbenchMessage[]
+  readonly running: Set<number>
+}
+
+/** Clone externally owned rows on first write. Whole-slice replacements (e.g.
+ * a failed session) invalidate the draft and reseed its running-row index. */
+function replayMessageRows(rows: readonly WorkbenchMessage[], context: ProjectionContext): ReplayMessageRows {
+  const cached = context.messages
+  if (cached && (cached.rows === rows || cached.source === rows)) return cached
+  const running = new Set<number>()
+  rows.forEach((row, index) => { if (row.running) running.add(index) })
+  return context.messages = { source: rows, rows: rows.slice(), running }
+}
+
+function writeMessage(
+  document: WorkbenchDocument, index: number, message: WorkbenchMessage, context?: ProjectionContext,
+): WorkbenchDocument {
+  const draft = context && replayMessageRows(document.messages, context)
+  const rows = draft?.rows ?? document.messages.slice()
+  const wasRunning = rows[index]?.running === true
+  rows[index] = message
+  if (draft) {
+    if (message.running !== wasRunning) {
+      if (message.running) draft.running.add(index)
+      else draft.running.delete(index)
+    }
+  } else {
+    const known = runningRole.get(document.messages)
+    if (known === null) runningRole.set(rows, message.running ? message.role : null)
+    else if (known !== undefined && (!message.running || message.role === known)) runningRole.set(rows, known)
+  }
+  return { ...document, messages: rows }
+}
+
 function settleSupersededRunningMessages(
   document: WorkbenchDocument,
   continuingRole?: WorkbenchMessage['role'],
+  context?: ProjectionContext,
 ): WorkbenchDocument {
-  if (!document.messages.some(message => message.running && message.role !== continuingRole)) return document
-  return {
-    ...document,
-    messages: document.messages.map(message => message.running && message.role !== continuingRole
-      ? freezeDeepSnapshot({ ...message, running: false })
-      : message),
+  if (context) {
+    const { rows, running } = replayMessageRows(document.messages, context)
+    let changed = false
+    for (const index of running) {
+      const row = rows[index]!
+      if (row.role === continuingRole) continue
+      rows[index] = freezeDeepSnapshot({ ...row, running: false })
+      running.delete(index)
+      changed = true
+    }
+    return changed ? { ...document, messages: rows } : document
   }
+  const known = runningRole.get(document.messages)
+  if (known === null || (known !== undefined && known === continuingRole)) return document
+  if (!document.messages.some(message => message.running && message.role !== continuingRole)) {
+    runningRole.set(document.messages, continuingRole ?? null)
+    return document
+  }
+  const messages = document.messages.map(message => message.running && message.role !== continuingRole
+    ? freezeDeepSnapshot({ ...message, running: false }) : message)
+  runningRole.set(messages, continuingRole ?? null)
+  return { ...document, messages }
 }
 
 function messageIdentityFor(envelope: WorkbenchEventEnvelope): Pick<WorkbenchMessage, 'id' | 'segmentId'> {
@@ -1402,6 +1442,7 @@ function settleTextSegment(
   document: WorkbenchDocument,
   envelope: WorkbenchEventEnvelope,
   role: WorkbenchMessage['role'],
+  context?: ProjectionContext,
 ): WorkbenchDocument {
   let index = findTerminalTargetIndex(document.messages, envelope.identity, role)
   // An out-of-order (journal-earlier) terminal may target a segment the
@@ -1413,15 +1454,10 @@ function settleTextSegment(
   if (index < 0) return document
   const target = document.messages[index]!
   if (!target.running) return document
-  return {
-    ...document,
-    messages: document.messages.map((message, messageIndex) => messageIndex === index
-      ? freezeDeepSnapshot({ ...message, running: false, sequence: envelope.sequence })
-      : message),
-  }
+  return writeMessage(document, index, freezeDeepSnapshot({ ...target, running: false, sequence: envelope.sequence }), context)
 }
 
-function settleReasoningSegment(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope): WorkbenchDocument {
+function settleReasoningSegment(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope, context?: ProjectionContext): WorkbenchDocument {
   let index = findTerminalTargetIndex(document.messages, envelope.identity, 'reasoning')
   const journalEarlierTerminal = envelope.sequence < terminalSessionSequence(document)
   if (index < 0 && journalEarlierTerminal) {
@@ -1438,17 +1474,10 @@ function settleReasoningSegment(document: WorkbenchDocument, envelope: Workbench
   // segment in replay order: recompute the settled state it may have been
   // sealed with by an out-of-order session fence.
   if (!target.running && !journalEarlierTerminal && (target.thoughtDurationMs !== undefined || durationMs === undefined)) return document
-  return {
-    ...document,
-    messages: document.messages.map((message, messageIndex) => messageIndex === index
-      ? freezeDeepSnapshot({
-          ...message,
-          running: false,
-          sequence: envelope.sequence,
-          ...(durationMs !== undefined ? { thoughtDurationMs: durationMs } : {}),
-        })
-      : message),
-  }
+  return writeMessage(document, index, freezeDeepSnapshot({
+    ...target, running: false, sequence: envelope.sequence,
+    ...(durationMs !== undefined ? { thoughtDurationMs: durationMs } : {}),
+  }), context)
 }
 
 function findTerminalTargetIndex(

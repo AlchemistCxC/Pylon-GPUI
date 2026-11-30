@@ -41,10 +41,42 @@ function redactSensitiveInteractionPayload(payload: unknown): unknown {
   return out
 }
 
+/** Batch-only. Map order matches the public array: a transition moves to the
+ * tail, filling missing fields on an expired interaction keeps its position. */
+export interface ReplayInteractions {
+  readonly ordered: Map<string, WorkbenchInteraction>
+  changed: boolean
+}
+
+export function createReplayInteractions(rows: readonly WorkbenchInteraction[]): ReplayInteractions | null {
+  const ordered = new Map<string, WorkbenchInteraction>()
+  for (const row of rows) {
+    // Older/imported documents with repeated ids retain the array semantics.
+    if (ordered.has(row.id)) return null
+    ordered.set(row.id, row)
+  }
+  return { ordered, changed: false }
+}
+
+function writeInteraction(
+  document: WorkbenchDocument, interaction: WorkbenchInteraction, moveToTail: boolean, replay?: ReplayInteractions | null,
+): WorkbenchDocument {
+  if (replay) {
+    if (moveToTail) replay.ordered.delete(interaction.id)
+    replay.ordered.set(interaction.id, interaction)
+    replay.changed = true
+    return document
+  }
+  const interactions = moveToTail
+    ? [...document.interactions.filter(item => item.id !== interaction.id), interaction]
+    : document.interactions.map(item => item.id === interaction.id ? interaction : item)
+  return { ...document, interactions }
+}
+
 /** C11：interaction 投影——结构化 request/response、终态幂等（首个 resolved/expired 权威，重复响应忽略）。 */
-export function reduceInteraction(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope, event: InteractionEvent): WorkbenchDocument {
+export function reduceInteraction(document: WorkbenchDocument, envelope: WorkbenchEventEnvelope, event: InteractionEvent, replay?: ReplayInteractions | null): WorkbenchDocument {
   const id = event.interactionId || envelope.identity.interactionId || envelope.eventId
-  const previous = document.interactions.find(item => item.id === id)
+  const previous = replay ? replay.ordered.get(id) : document.interactions.find(item => item.id === id)
   // 幂等：已进入 resolved/expired 终态后，迟到的响应/过期事件只补缺字段不改写既有事实
   if (previous && previous.status !== 'requested') {
     if (previous.status === 'resolved') return document
@@ -53,7 +85,7 @@ export function reduceInteraction(document: WorkbenchDocument, envelope: Workben
       ...(previous.response === undefined && event.response !== undefined ? { response: event.response } : {}),
       ...(previous.reason === undefined && event.reason !== undefined ? { reason: event.reason } : {}),
     }
-    return { ...document, interactions: document.interactions.map(item => item.id === id ? filled : item) }
+    return writeInteraction(document, filled, false, replay)
   }
   const status = event.type === 'interaction.requested' ? 'requested' : event.type === 'interaction.expired' ? 'expired' : 'resolved'
   const interaction: WorkbenchInteraction = {
@@ -67,6 +99,6 @@ export function reduceInteraction(document: WorkbenchDocument, envelope: Workben
     reason: event.reason ?? previous?.reason,
     sequence: envelope.sequence,
   }
-  return { ...document, interactions: [...document.interactions.filter(item => item.id !== id), interaction] }
+  return writeInteraction(document, interaction, true, replay)
 }
 
