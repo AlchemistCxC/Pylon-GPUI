@@ -1,10 +1,12 @@
+import { errorMessage } from './pylonCliTool.ts'
+export { createPylonCliTool, errorMessage } from './pylonCliTool.ts'
 import cliManifest from '../../shared/pylon-cli-manifest.json' with { type: 'json' }
 import type { HotSwapMode } from '../plugin-runtime/shadowUpdate.ts'
 
 // B-8c：接口面（13 个 ControlPort + DTO + wire 归一化）已拆至 pylonCliPorts；
 // 此处 re-export 维持 pylonCliService 既有公开面（消费方 import 零改动）。
 export * from './pylonCliPorts.ts'
-import type { PylonCliInput, PylonCliServicePorts, PylonCliToolOutput } from './pylonCliPorts.ts'
+import type { PylonCliInput, PylonCliServicePorts } from './pylonCliPorts.ts'
 
 export const PYLON_CLI_COMMANDS: readonly string[] = Object.freeze([...cliManifest.commands])
 export const CLI_ALIASES: Readonly<Record<string, string>> = Object.freeze({ ...cliManifest.aliases })
@@ -65,24 +67,6 @@ function commandArguments(args: Record<string, unknown>): Record<string, unknown
   delete forwarded.commandId
   if (remainingPositionals.length > 0) forwarded.positionals = remainingPositionals
   return forwarded
-}
-
-/** 错误文本归一（#36）：Tauri 命令 reject 的是 PylonError 序列化出的结构化
- *  对象 `{code, message}`，不是 Error 实例——裸 String(obj) 得到 "[object Object]"，
- *  真实失败原因（kind 门禁、revision 冲突等）全部丢失。优先取结构化 message，
- *  其余对象受控 JSON 序列化兜底。pylonCliBridge 的 native 回包同用此实现。 */
-export function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  if (typeof error === 'object' && error !== null) {
-    const message = (error as { message?: unknown }).message
-    if (typeof message === 'string' && message !== '') return message
-    try {
-      return JSON.stringify(error)
-    } catch {
-      return String(error)
-    }
-  }
-  return String(error)
 }
 
 function isHotSwapMode(value: unknown): value is HotSwapMode {
@@ -540,17 +524,3 @@ export class PylonCliService {
     return this.operations.get(operationId) ?? operation
   }
 }
-
-export function createPylonCliTool(service: PylonCliService) {
-  return {
-    name: 'pylon_cli' as const,
-    async execute(input: PylonCliInput, options: { signal?: AbortSignal } = {}): Promise<PylonCliToolOutput> {
-      try {
-        return { ok: true, result: await service.execute(input, options) }
-      } catch (error) {
-        return { ok: false, error: { code: 'pylon_cli_error', message: errorMessage(error) } }
-      }
-    },
-  }
-}
-

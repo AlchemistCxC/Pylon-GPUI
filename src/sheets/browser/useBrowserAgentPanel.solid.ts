@@ -1,7 +1,6 @@
 import { createEffect, createSignal, untrack, type Accessor } from 'solid-js'
 import { appClients } from '../../app/appClients.ts'
 import { reportRuntimeError } from '../../app/runtimeError'
-import { getPylonCliService } from '../../cli/pylonCliRuntime.ts'
 import {
   BrowserAgentToolError,
   type BrowserAgentOp,
@@ -137,6 +136,7 @@ export function useBrowserAgentPanel(input: BrowserAgentPanelInput) {
       return
     }
     try {
+      const { getPylonCliService } = await import('../../cli/pylonCliRuntime.ts')
       await getPylonCliService().execute({ command: 'session send', args: { sessionId, content }, timeoutMs: 120_000 }, {})
       setAskAiDraft('')
     } catch (error) {
