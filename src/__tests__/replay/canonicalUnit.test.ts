@@ -268,3 +268,19 @@ describe('turn.unit 段内事件读入（#81 回归修复）', () => {
     expect(parseTurnUnitPayload(unit)).toBeUndefined()
   })
 })
+
+it('tests coverage against the union of nested and unordered units while preserving input order', () => {
+  const rows = chunkRows(Array.from({ length: 15 }, (_, i) => rawUser(String(i + 1))))
+  const unit = (start: number, end: number) => unitRowFromTurn([
+    rows[start - 1]!, { ...rows[end - 1]!, eventType: 'turn.completed' },
+  ])
+  const wide = unit(2, 9)
+  const nested = unit(4, 6)
+  const overlap = unit(8, 11)
+  const broken = { ...wide, sequence: 14, typedPayload: {} }
+  const input = Object.freeze([rows[14]!, nested, rows[9]!, rows[5]!, broken,
+    wide, rows[0]!, overlap, rows[1]!, rows[10]!, rows[11]!])
+  const result = expandTurnUnitRows(input)
+  expect(result.map(row => row.sequence)).toEqual([15, 4, 6, 14, 2, 9, 1, 8, 11, 12])
+  expect(result[3]).toBe(broken)
+})

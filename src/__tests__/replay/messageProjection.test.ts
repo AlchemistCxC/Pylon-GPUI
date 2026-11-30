@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { createCanonicalEvent, type CanonicalEventOwner } from '../../domains/events/eventSchema'
-import { projectMessagesFromCanonical } from '../../domains/events/messageProjection'
+import { effectiveCanonicalProjectionEvents, projectMessagesFromCanonical } from '../../domains/events/messageProjection'
 import type { CanonicalConversationEvent } from '../../domains/events/eventSchema'
 
 const owner: CanonicalEventOwner = { profileId: 'p1', agentId: 'peri', localSessionId: 'local:s1' }
@@ -378,4 +378,23 @@ describe('projectMessagesFromCanonical', () => {
       ['assistant', 'missingtail'],
     ])
   })
+})
+
+it('keeps the first recovery anchor and the insertion floor across missing or repeated keys', () => {
+  const ordinary = ['A', 'X', 'B', 'X', 'Z'].map((text, i) =>
+    event({ sequence: i + 1, eventType: 'assistant.text.delta', text }))
+  const recovered = (sequence: number, text: string, anchor?: string, ordinal?: number) => event({
+    sequence, eventType: 'assistant.text.delta', text,
+    rawPayload: { params: { update: { _meta: {
+      pylonCanonicalRecovery: true, pylonReplayOrdinal: ordinal,
+      pylonReplayAnchor: anchor && { update: { sessionUpdate: 'agent_message_chunk', content: { text: anchor } } },
+    } } } },
+  })
+  const rows = [...ordinary, recovered(6, 'tail'), recovered(7, 'X', 'A', 0),
+    recovered(8, 'same as recovered', 'X', 1), recovered(9, 'near Z', 'Z', 2),
+    recovered(10, 'behind floor', 'A', 2), recovered(11, 'absent key', 'missing', 3)]
+  const ordered = effectiveCanonicalProjectionEvents(Object.freeze(rows.slice().reverse()))
+  expect(ordered.map(row => row.eventId)).toEqual([7, 8, 1, 2, 3, 4, 9, 10, 11, 6, 5].map(i => rows[i - 1]!.eventId))
+  expect(ordered.map(row => row.sequence)).toEqual(rows.map(row => row.sequence))
+  expect(rows[6]!.sequence).toBe(7)
 })
