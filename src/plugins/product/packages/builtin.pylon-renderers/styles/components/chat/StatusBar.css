@@ -1,7 +1,0 @@
-/* Permission retains the raw mode for semantic coloring; labels are localized.
-   Explicit widget colors apply in classic/tactical and customization views. */
-.cc-permission-trigger { display:flex; align-items:center; justify-content:center; box-sizing:border-box; border:none; padding:0; cursor:pointer; font-family:var(--mono); color:inherit; }
-.solid-workbench-control-center-slot .cc-permission-trigger[data-mode="bypass"] { color:var(--cc-widget-color,var(--tool-err)); }
-.solid-workbench-control-center-slot .cc-permission-trigger[data-mode="auto"] { color:var(--cc-widget-color,var(--mode-auto-color)); }
-.solid-workbench-control-center-slot .cc-permission-trigger[data-mode="edit"] { color:var(--cc-widget-color,var(--mode-edit-color)); }
-.solid-workbench-control-center-slot .cc-permission-trigger[data-mode="default"] { color:var(--cc-widget-color,var(--text-dim)); }

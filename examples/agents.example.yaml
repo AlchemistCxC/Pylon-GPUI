@@ -1,0 +1,8 @@
+# Install an ACP agent, then import this file in Pylon GPUI.
+# Executable names use PATH. Relative exe paths and cwd use this file's directory.
+agents:
+  codex:
+    name: Codex
+    transport: subprocess
+    exe: codex-acp
+    default: true
