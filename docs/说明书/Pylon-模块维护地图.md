@@ -41,6 +41,9 @@
 
 ## 会话与渲染边界
 
+- #761 的批量回放草稿、覆盖区间和互动顺序由 workbenchProjectorReducer、workbenchProjectorDiagnostics 与 interactionProjection 维护。PlainMessageList 负责窗口内行包装和高度，MarkdownContent 与 markdownRenderModel 负责增量尾段及缓存归还，mathMarkup 同时给公式输入和输出计入缓存预算。
+- SQLite 的 compact 分页仅检查本页候选序列涉及的覆盖跨度，回合折叠与内容摘要由 turn_rollup 维护。canonicalUnit 与 messageProjection 负责单元展开和恢复锚点归位，messageProjectionRules 负责批量消息和单事件归约。搜索的读侧批次在 canonicalEventRepository 与 EventService.search_rows 之间传递，投影和摘要仍由 searchService 生成。
+
 ```mermaid
 flowchart LR
   A[ACP notification / session response] --> B[Native session journal / frontend host]

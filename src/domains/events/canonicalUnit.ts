@@ -164,6 +164,22 @@ export function parseTurnUnitPayload(event: CanonicalConversationEvent): TurnUni
   }
 }
 
+function expandUnitSegment(event: CanonicalConversationEvent, segment: TurnUnitSegment): CanonicalConversationEvent {
+  if (segment.kind !== 'delta-run') return segment.event
+  return createCanonicalEvent({
+    owner: event.owner,
+    clientGeneration: event.clientGeneration,
+    sequence: segment.seqEnd,
+    occurredAt: segment.occurredAt,
+    receivedAt: segment.occurredAt,
+    eventType: segment.eventType,
+    payloadVersion: event.payloadVersion,
+    ...(segment.identity ? { identity: segment.identity } : {}),
+    typedPayload: { text: segment.text },
+    rawPayload: { kind: 'turn-unit-segment', unitEventId: event.eventId },
+  })
+}
+
 /**
  * 消息侧展开：unit 行 → segment 重建的 canonical 事件（eventId 由 owner+sequence
  * 推导，与逐行存储的行级 id 对齐）；**被任一单元覆盖的普通行一并丢弃**——因此
@@ -171,37 +187,43 @@ export function parseTurnUnitPayload(event: CanonicalConversationEvent): TurnUni
  * 非 unit 且未被覆盖的行原样保留。
  */
 export function expandTurnUnitRows(events: readonly CanonicalConversationEvent[]): CanonicalConversationEvent[] {
-  const unitRanges: Array<readonly [number, number]> = []
-  for (const event of events) {
+  const units = new Map<number, CanonicalConversationEvent[]>()
+  const ranges: { start: number; end: number }[] = []
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!
     const payload = parseTurnUnitPayload(event)
-    if (payload) unitRanges.push([payload.seqStart, payload.seqEnd])
+    if (!payload) continue
+    ranges.push({ start: payload.seqStart, end: payload.seqEnd })
+    units.set(i, payload.segments.map(segment => expandUnitSegment(event, segment)))
   }
-  const covered = (sequence: number): boolean =>
-    unitRanges.some(([start, end]) => sequence >= start && sequence <= end)
-  return events.flatMap(event => {
-    const payload = parseTurnUnitPayload(event)
-    if (!payload) {
-      if (unitRanges.length > 0 && covered(event.sequence)) return []
-      return [event]
-    }
-    return payload.segments.map(segment => {
-      if (segment.kind === 'event') return segment.event
-      // #380-b：压缩段展开成末拍那一行——中间拍在投影上被末拍取代（写侧的累积判据
-      // 保证了「末拍正文包含中间拍全部正文」），故与逐拍投影等价。
-      if (segment.kind === 'tool-run') return segment.event
-      return createCanonicalEvent({
-        owner: event.owner,
-        clientGeneration: event.clientGeneration,
-        sequence: segment.seqEnd,
-        occurredAt: segment.occurredAt,
-        receivedAt: segment.occurredAt,
-        eventType: segment.eventType,
-        payloadVersion: event.payloadVersion,
-        ...(segment.identity ? { identity: segment.identity } : {}),
-        typedPayload: { text: segment.text },
-        rawPayload: { kind: 'turn-unit-segment', unitEventId: event.eventId },
-      })
-    })
-  })
-}
+  if (units.size === 0) return events.slice()
 
+  // Sorting by start and retaining the furthest end to date makes both
+  // columns monotone, even for nested, overlapping or out-of-order units.
+  ranges.sort((a, b) => a.start - b.start)
+  for (let i = 1; i < ranges.length; i++) {
+    ranges[i]!.end = Math.max(ranges[i]!.end, ranges[i - 1]!.end)
+  }
+  const covered = (sequence: number): boolean => {
+    let low = 0
+    let high = ranges.length
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      if (ranges[mid]!.end < sequence) low = mid + 1
+      else high = mid
+    }
+    return low < ranges.length && ranges[low]!.start <= sequence
+  }
+  const expanded: CanonicalConversationEvent[] = []
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!
+    const segments = units.get(i)
+    if (segments) {
+      for (const segment of segments) expanded.push(segment)
+      units.delete(i)
+    } else if (!covered(event.sequence)) {
+      expanded.push(event)
+    }
+  }
+  return expanded
+}

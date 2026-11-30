@@ -26,9 +26,7 @@ function foldCase(id: string, meta: CaseMeta, events: readonly unknown[], note?:
 
 /**
  * live 单事件续折（#440/#449）：前端 `applyLive` 的每帧路径——在**已折好的大文档**上
- * 逐事件 `reduceWorkbenchEvent`。一 run = 1 条 `session.status-updated running`（真实
- * 「新回合开始」形状——基文档以 session.completed 收尾，不先回 running 的话 64 连拍
- * 会被 late-event-after-terminal 栅栏整批丢弃，审查轮 P0）+ 64 条 assistant 文本 delta
+ * 逐事件 `reduceWorkbenchEvent`。一 run = 1 条用户消息启动新回合 + 64 条 assistant 文本 delta
  * 链折到同一 running 行。
  *
  * **口径边界（审查轮 P1 修正）**：本 pair 直调投影器，量的只有**归约层**——timeline
@@ -45,7 +43,8 @@ function liveCase(id: string, meta: CaseMeta, blocks: number, note?: string): Pe
       const base = foldedWorkbenchDocument(blocks)
       const revive = envelope(
         base.revision + 1,
-        { type: 'session.status-updated', status: 'running' },
+        { type: 'message.started', role: 'user', parts: [{ kind: 'text', text: '下一回合' }] },
+        { messageId: 'live-next-user' },
       )
       prepared = { base, frames: [revive, ...buildLiveDeltas(base.revision + 1)] }
     }
@@ -61,6 +60,7 @@ function liveCase(id: string, meta: CaseMeta, blocks: number, note?: string): Pe
       const { base, frames } = ensure()
       let document = base
       for (const frame of frames) document = reduceWorkbenchEvent(document, frame)
+      if (document.messages.at(-1)?.content.length !== 64 * 24) throw new Error('live delta fixture did not append all 64 chunks')
     },
   }
 }
@@ -103,11 +103,11 @@ export function buildProjectorSuite(): PerfSuite {
         name: 'reduceWorkbenchEvent(live)',
         domain: 'projector',
         wiredAt: 'src/domains/workbench/workbenchProjectorReducer.ts（#486 项2 四分后实体位；原 workbenchProjector.ts:423，经门面再导出；经 agentWorkbenchSession.applyLive 每信封调用）',
-        note: 'live 单事件归约成本：基文档（s≈1k / m≈10k / l≈40k 行）上的 1+64 连拍（先回 running 再折消息）。只量投影器归约层（timeline 整表拷贝为主项）；runtime freezeDocument 与 publish 不在内，#440-b 不得用此 pair 归因。',
+        note: 'live 单事件归约成本：在已折好的基文档上发起新一轮用户消息，再追加 64 条 assistant 文本。校验最终收到的字符数。测量范围为投影器归约层，runtime freezeDocument 与 publish 单独测量。',
         cases: [
           liveCase('live-s', { scale: 's', flow: 'growing' }, 501),
           liveCase('live-m', { scale: 'm', flow: 'growing' }, 5_001),
-          liveCase('live-l', { scale: 'l', flow: 'growing' }, 20_001, '≈40k 行文档上的单事件折叠（#204③ 同量级会话）。'),
+          liveCase('live-l', { scale: 'l', flow: 'growing' }, 20_001, '约 60k 条消息、225k 条时间线事件的文档上续折。'),
         ],
       },
     ],

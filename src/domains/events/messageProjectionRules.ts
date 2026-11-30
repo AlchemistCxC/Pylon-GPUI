@@ -45,14 +45,16 @@ function timeOf(event: CanonicalConversationEvent): string {
   return Number.isNaN(parsed.getTime()) ? '' : parsed.toLocaleTimeString()
 }
 
+function settledMessage(message: Message): Message {
+  if (!message.running) return message
+  return message.role === 'tool'
+    ? { ...message, running: false, toolStatus: message.toolStatus || 'completed' }
+    : { ...message, running: false }
+}
+
 /** 终态事件统一清除 running；running tool 没有 status 时补 completed。 */
 export function settleMessages(messages: readonly Message[]): Message[] {
-  return messages.map(message => {
-    if (message.role === 'tool' && message.running) {
-      return { ...message, running: false, toolStatus: message.toolStatus || 'completed' }
-    }
-    return message.running ? { ...message, running: false } : message
-  })
+  return messages.map(settledMessage)
 }
 
 export function stringifyToolOutput(rawOutput: unknown): string {
@@ -74,15 +76,46 @@ function toolInputSummary(
   return options.toolInputSummary?.(title, rawInput, toolKind) || fallbackToolInput(rawInput)
 }
 
+/** Private to one complete fold; indices are never stored on published messages. */
+interface ReplayIndex {
+  readonly tools: Map<string, number>
+  readonly running: Set<number>
+}
+
+function settleState(state: MessageProjectionState, replay?: ReplayIndex): MessageProjectionState {
+  if (!replay) return { ...state, messages: settleMessages(state.messages) }
+  for (const index of replay.running) state.messages[index] = settledMessage(state.messages[index]!)
+  replay.running.clear()
+  return state
+}
+
 function appendMessage(
-  state: MessageProjectionState,
-  message: Message,
-  sequence: number = state.sequence,
+  state: MessageProjectionState, message: Message, sequence: number, replay?: ReplayIndex,
 ): MessageProjectionState {
-  return {
-    messages: [...state.messages, message],
-    sequence,
+  if (!replay) return { messages: [...state.messages, message], sequence }
+  const index = state.messages.length
+  state.messages.push(message)
+  state.sequence = sequence
+  if (message.role === 'tool') replay.tools.set(message.id, index)
+  if (message.running) replay.running.add(index)
+  return state
+}
+
+function updateTool(
+  state: MessageProjectionState, id: string, update: (message: Message) => Message, replay?: ReplayIndex,
+): MessageProjectionState | undefined {
+  if (!replay) {
+    if (!state.messages.some(message => message.id === id)) return undefined
+    // The public single-frame API also accepts restored arrays with repeated ids.
+    return { ...state, messages: state.messages.map(message => message.id === id ? update(message) : message) }
   }
+  const index = replay.tools.get(id)
+  if (index === undefined) return undefined
+  const message = update(state.messages[index]!)
+  state.messages[index] = message
+  if (message.running) replay.running.add(index)
+  else replay.running.delete(index)
+  return state
 }
 
 /** 对单个 canonical event 应用 Message 语义；unknown/interaction 等事件保持 no-op。 */
@@ -91,16 +124,25 @@ export function reduceCanonicalMessageEvent(
   event: CanonicalConversationEvent,
   options: MessageProjectionRulesOptions = {},
 ): MessageProjectionState {
+  return applyMessageEvent(state, event, options)
+}
+
+function applyMessageEvent(
+  state: MessageProjectionState,
+  event: CanonicalConversationEvent,
+  options: MessageProjectionRulesOptions,
+  replay?: ReplayIndex,
+): MessageProjectionState {
   const formatTime = options.timeFormatter ?? timeOf
 
   switch (event.eventType) {
     case 'user.message': {
       const text = textOf(event)
       if (text === undefined) return state
-      const messages = settleMessages(state.messages)
+      const settled = settleState(state, replay)
       const sequence = state.sequence + 1
       const identity = identityOf(event)
-      return appendMessage({ messages, sequence: state.sequence }, {
+      return appendMessage(settled, {
         id: `user-${sequence}`,
         role: 'user',
         // #253②：sender 用角色标签而非 owner 键——localSessionId（local:{id}）是内部
@@ -111,7 +153,7 @@ export function reduceCanonicalMessageEvent(
         agentId: event.owner.agentId,
         running: false,
         ...(identity ? { externalIdentity: identity } : {}),
-      }, sequence)
+      }, sequence, replay)
     }
 
     case 'assistant.text.delta':
@@ -133,16 +175,17 @@ export function reduceCanonicalMessageEvent(
         lastIdentity: last?.externalIdentity,
         incomingIdentity: identity,
       })
-      if (append.shouldAppend) {
-        return {
-          ...state,
-          messages: state.messages.map((message, index) => index === state.messages.length - 1
-            ? { ...message, content: message.content + text, ...(append.identity ? { externalIdentity: append.identity } : {}) }
-            : message),
+      if (last && append.shouldAppend) {
+        const messages = replay ? state.messages : state.messages.slice()
+        messages[messages.length - 1] = {
+          ...last,
+          content: last.content + text,
+          ...(append.identity ? { externalIdentity: append.identity } : {}),
         }
+        return replay ? state : { ...state, messages }
       }
       const sequence = state.sequence + 1
-      return appendMessage({ messages: state.messages, sequence: state.sequence }, {
+      return appendMessage(state, {
         id: `${role === 'assistant' ? 'msg' : 'thought'}-${sequence}`,
         role,
         // #253②：'peri' 是 Peri 单 Agent 时代的硬编码遗物，任何 provider 的
@@ -153,7 +196,7 @@ export function reduceCanonicalMessageEvent(
         running: false,
         agentId: event.owner.agentId,
         ...(identity ? { externalIdentity: identity } : {}),
-      }, sequence)
+      }, sequence, replay)
     }
 
     case 'tool.call.started': {
@@ -163,22 +206,17 @@ export function reduceCanonicalMessageEvent(
       const title = tool.title || '?'
       const rawInput = tool.rawInput
       const inputStr = toolInputSummary(title, rawInput, tool.kind, options)
-      const existing = state.messages.find(message => message.id === `tool-${toolCallId}`)
-      if (existing) {
-        return {
-          ...state,
-          messages: state.messages.map(message => message.id === existing.id ? {
-            ...message,
-            toolName: title,
-            sender: `tool:${title}`,
-            toolKind: tool.kind ?? message.toolKind,
-            toolInput: inputStr,
-            contentBlocks: tool.contentBlocks as Message['contentBlocks'],
-            rawInput,
-            clientGeneration: event.clientGeneration,
-          } : message),
-        }
-      }
+      const updated = updateTool(state, `tool-${toolCallId}`, message => ({
+        ...message,
+        toolName: title,
+        sender: `tool:${title}`,
+        toolKind: tool.kind ?? message.toolKind,
+        toolInput: inputStr,
+        contentBlocks: tool.contentBlocks as Message['contentBlocks'],
+        rawInput,
+        clientGeneration: event.clientGeneration,
+      }), replay)
+      if (updated) return updated
       return appendMessage(state, {
         id: `tool-${toolCallId}`,
         role: 'tool',
@@ -194,7 +232,7 @@ export function reduceCanonicalMessageEvent(
         clientGeneration: event.clientGeneration,
         running: true,
         externalIdentity: { toolCallId },
-      })
+      }, state.sequence, replay)
     }
 
     case 'tool.call.updated':
@@ -205,46 +243,41 @@ export function reduceCanonicalMessageEvent(
       const tool = toolFieldsFromCanonical(event)
       const outputStr = stringifyToolOutput(tool.rawOutput)
       const lines = outputStr ? outputStr.split(/\n/).filter(line => line.trim()).length : 0
-      const existing = state.messages.find(message => message.id === `tool-${toolCallId}`)
-      if (!existing) {
-        return appendMessage(state, {
-          id: `tool-${toolCallId}`,
-          role: 'tool',
-          sender: 'tool:?',
-          content: '',
-          time: formatTime(event),
-          agentId: event.owner.agentId,
-          toolName: '?',
-          toolOutput: outputStr,
-          toolOutputLines: lines,
-          toolKind: tool.kind,
-          contentBlocks: tool.contentBlocks as Message['contentBlocks'],
-          toolStatus: tool.status,
-          rawOutput: tool.rawOutput,
-          clientGeneration: event.clientGeneration,
-          running: false,
-          externalIdentity: { toolCallId },
-        })
-      }
-      return {
-        ...state,
-        messages: state.messages.map(message => message.id === existing.id ? {
-          ...message,
-          toolOutput: outputStr,
-          toolOutputLines: lines,
-          toolStatus: tool.status,
-          toolKind: tool.kind ?? message.toolKind,
-          contentBlocks: (tool.contentBlocks ?? message.contentBlocks) as Message['contentBlocks'],
-          rawOutput: tool.rawOutput !== undefined ? tool.rawOutput : message.rawOutput,
-          clientGeneration: event.clientGeneration,
-          running: false,
-        } : message),
-      }
+      const updated = updateTool(state, `tool-${toolCallId}`, message => ({
+        ...message,
+        toolOutput: outputStr,
+        toolOutputLines: lines,
+        toolStatus: tool.status,
+        toolKind: tool.kind ?? message.toolKind,
+        contentBlocks: (tool.contentBlocks ?? message.contentBlocks) as Message['contentBlocks'],
+        rawOutput: tool.rawOutput !== undefined ? tool.rawOutput : message.rawOutput,
+        clientGeneration: event.clientGeneration,
+        running: false,
+      }), replay)
+      if (updated) return updated
+      return appendMessage(state, {
+        id: `tool-${toolCallId}`,
+        role: 'tool',
+        sender: 'tool:?',
+        content: '',
+        time: formatTime(event),
+        agentId: event.owner.agentId,
+        toolName: '?',
+        toolOutput: outputStr,
+        toolOutputLines: lines,
+        toolKind: tool.kind,
+        contentBlocks: tool.contentBlocks as Message['contentBlocks'],
+        toolStatus: tool.status,
+        rawOutput: tool.rawOutput,
+        clientGeneration: event.clientGeneration,
+        running: false,
+        externalIdentity: { toolCallId },
+      }, state.sequence, replay)
     }
 
     case 'turn.completed':
     case 'turn.failed':
-      return { ...state, messages: settleMessages(state.messages) }
+      return settleState(state, replay)
 
     default:
       return state
@@ -257,7 +290,8 @@ export function projectCanonicalMessages(
   options: MessageProjectionRulesOptions = {},
 ): Message[] {
   let state: MessageProjectionState = { messages: [], sequence: 0 }
-  for (const event of events) state = reduceCanonicalMessageEvent(state, event, options)
+  const replay: ReplayIndex = { tools: new Map(), running: new Set() }
+  for (const event of events) state = applyMessageEvent(state, event, options, replay)
   return state.messages
 }
 

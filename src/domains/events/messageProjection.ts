@@ -52,9 +52,7 @@ function canonicalRecoveryMetadata(event: CanonicalConversationEvent): Record<st
   return meta as Record<string, unknown>
 }
 
-function canonicalRecoveryAnchor(event: CanonicalConversationEvent): CanonicalConversationEvent | undefined {
-  const meta = canonicalRecoveryMetadata(event)
-  if (!meta) return undefined
+function canonicalRecoveryAnchor(event: CanonicalConversationEvent, meta: Record<string, unknown>): CanonicalConversationEvent | undefined {
   const anchor = (meta as { pylonReplayAnchor?: unknown }).pylonReplayAnchor
   if (!anchor || typeof anchor !== 'object') return undefined
   return normalizeRawEvent(anchor, {
@@ -83,35 +81,50 @@ export function effectiveCanonicalProjectionEvents(
   // compact 读只返回单元 + 未覆盖行；L3 裁剪后逐行数据已不在库内）。
   const expanded = expandTurnUnitRows(sorted)
   const live = reconcileOptimisticUserEvents(expanded.filter(event => event.eventType !== 'history.snapshot'))
-  const recoveredEvents = live
-    .filter(event => canonicalRecoveryMetadata(event))
-    .sort((left, right) => {
-      const leftOrdinal = canonicalRecoveryMetadata(left)?.pylonReplayOrdinal
-      const rightOrdinal = canonicalRecoveryMetadata(right)?.pylonReplayOrdinal
-      return (typeof leftOrdinal === 'number' ? leftOrdinal : Number.MAX_SAFE_INTEGER)
-        - (typeof rightOrdinal === 'number' ? rightOrdinal : Number.MAX_SAFE_INTEGER)
-    })
-  if (recoveredEvents.length > 0) {
-    // Recovered rows are durable canonical events. Their sequence is the migration append
-    // position, so place them back before the explicit live anchor captured in SQLite.
-    const merged = live.filter(event => !recoveredEvents.includes(event))
-    let insertionFloor = 0
-    for (const recovered of recoveredEvents) {
-      const anchor = canonicalRecoveryAnchor(recovered)
-      const anchorIndex = anchor
-        ? merged.findIndex(event => eventProjectionKey(event) === eventProjectionKey(anchor))
-        : -1
-      const position = anchorIndex >= insertionFloor ? anchorIndex : insertionFloor
-      merged.splice(Math.min(position, merged.length), 0, recovered)
-      insertionFloor = position + 1
+  const recovered: { event: CanonicalConversationEvent; ordinal: number; anchorKey?: string }[] = []
+  // Normal (unmigrated) journals return their existing ordered rows.
+  let ordinary: CanonicalConversationEvent[] | undefined
+  const anchors = new Map<string, number>()
+  for (let i = 0; i < live.length; i++) {
+    const event = live[i]!
+    const meta = canonicalRecoveryMetadata(event)
+    if (!meta) {
+      ordinary?.push(event)
+      continue
     }
-    return merged.map((event, index) => ({ ...event, sequence: index + 1 }))
+    ordinary ??= live.slice(0, i)
+    const ordinal = typeof meta.pylonReplayOrdinal === 'number' ? meta.pylonReplayOrdinal : Number.MAX_SAFE_INTEGER
+    const anchor = canonicalRecoveryAnchor(event, meta)
+    const anchorKey = anchor && eventProjectionKey(anchor)
+    if (anchorKey !== undefined) anchors.set(anchorKey, -1)
+    recovered.push({ event, ordinal, anchorKey })
   }
-  // 正常路径优先使用逐条 durable live rows，避免 snapshot 的分组顺序覆盖工具/文字交错。
-  // history.snapshot is retained only as forensic evidence. It is never a second
-  // projection source: missing local facts must be reported by recovery, not synthesized
-  // in the renderer from an unverified agent replay payload.
-  return live
+  if (!ordinary) return live
+
+  // Only the first occurrence can serve as an anchor, even when a later
+  // occurrence is closer. Index requested keys once, including absent keys.
+  let missing = anchors.size
+  for (let i = 0; i < ordinary.length && missing > 0; i++) {
+    const key = eventProjectionKey(ordinary[i]!)
+    if (anchors.get(key) === -1) {
+      anchors.set(key, i)
+      missing--
+    }
+  }
+  recovered.sort((left, right) => left.ordinal - right.ordinal)
+  const merged: CanonicalConversationEvent[] = []
+  const append = (event: CanonicalConversationEvent) => merged.push({ ...event, sequence: merged.length + 1 })
+  let cursor = 0
+  for (const { event, anchorKey } of recovered) {
+    const position = anchorKey === undefined ? -1 : (anchors.get(anchorKey) ?? -1)
+    while (cursor < position) append(ordinary[cursor++]!)
+    append(event)
+    // A matching recovered event is now in the emitted prefix. Subsequent
+    // insertions targeting its key must stay at the current insertion floor.
+    if (anchors.size) anchors.delete(eventProjectionKey(event))
+  }
+  while (cursor < ordinary.length) append(ordinary[cursor++]!)
+  return merged
 }
 
 /** 内置投影实现（core.projector.canonicalMessage 与无插件回退共用）。 */

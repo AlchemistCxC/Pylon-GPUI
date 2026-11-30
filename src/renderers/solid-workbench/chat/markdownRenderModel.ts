@@ -36,6 +36,7 @@ const renderModelCache = new Map<string, Promise<MarkdownRoot>>()
  */
 const MAX_CACHE_CHARS = 2_000_000
 let cachedChars = 0
+let cacheGeneration = 0
 
 /**
  * #212：**已结算**的模型副本，供渲染层同步取用。
@@ -136,9 +137,10 @@ export function getMarkdownRenderModel(
       () => {},
     )
   } else if (options.incremental !== false) {
-    // 尾块路径：整段重解析的结果留作下一次 graft 的基座（跳过/失败的请求不留）。
+    // A parse can settle after its workbench has been closed.
+    const generation = cacheGeneration
     pending.then(
-      model => { if (model !== SKIPPED_MARKDOWN_ROOT) rememberGraftBase(markdown, model) },
+      model => { if (generation === cacheGeneration && model !== SKIPPED_MARKDOWN_ROOT) rememberGraftBase(markdown, model) },
       () => {},
     )
   }
@@ -146,7 +148,9 @@ export function getMarkdownRenderModel(
 }
 
 export function clearMarkdownRenderModelCache(): void {
+  cacheGeneration++
   renderModelCache.clear()
+  cachedChars = 0
   settledModels.clear()
   graftBases.clear()
   graftBaseChars = 0

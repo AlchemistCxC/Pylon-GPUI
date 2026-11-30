@@ -12,11 +12,14 @@
 //!
 //! 未终结 turn 不折叠（只在终态事件写入时触发）。
 
+use std::borrow::Cow;
+use std::io::{BufWriter, Write};
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::event_repo::{
-    canonical_event_wire, parse_canonical_event, CanonicalEventRow, EventError,
+    canonical_event_wire, parse_canonical_event_with_typed, CanonicalEventRow, EventError,
 };
 
 pub const TURN_UNIT_EVENT_TYPE: &str = "turn.unit";
@@ -139,8 +142,7 @@ fn fold_segments(rows: &[CanonicalEventRow], allow_tool_runs: bool) -> Vec<Segme
             .as_ref()
             .and_then(|typed| typed.get("text"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
         let markdown = row.raw_payload_json.contains("\"type\":\"markdown\"");
         if let Some(Segment::Run {
             event_type,
@@ -156,7 +158,7 @@ fn fold_segments(rows: &[CanonicalEventRow], allow_tool_runs: bool) -> Vec<Segme
                 && *identity == row.identity;
             if same_run {
                 *seq_end = row_seq_end;
-                run_text.push_str(&text);
+                run_text.push_str(text);
                 *run_markdown |= markdown;
                 index += 1;
                 continue;
@@ -167,7 +169,7 @@ fn fold_segments(rows: &[CanonicalEventRow], allow_tool_runs: bool) -> Vec<Segme
             seq_start,
             seq_end: row_seq_end,
             identity: row.identity.clone(),
-            text,
+            text: text.to_owned(),
             occurred_at: row.occurred_at.clone(),
             markdown,
         });
@@ -199,7 +201,7 @@ fn tool_run_at(rows: &[CanonicalEventRow], start: usize) -> Option<(usize, Value
         return None;
     }
     let mut text = tool_beat_text(first)?;
-    let mut keys = raw_update_keys(first)?;
+    let mut update = first.raw_payload.get("update")?.as_object()?;
     let mut end = start;
     while let Some(next) = rows.get(end + 1) {
         if next.event_type != TOOL_CALL_UPDATED_EVENT_TYPE
@@ -211,18 +213,18 @@ fn tool_run_at(rows: &[CanonicalEventRow], start: usize) -> Option<(usize, Value
         let Some(next_text) = tool_beat_text(next) else {
             break;
         };
-        if !next_text.starts_with(&text) {
+        if !next_text.starts_with(text.as_ref()) {
             break;
         }
-        let Some(next_keys) = raw_update_keys(next) else {
+        let Some(next_update) = next.raw_payload.get("update").and_then(Value::as_object) else {
             break;
         };
         // 键集只能长大：末拍必须涵盖此前每一拍出现过的键（否则该键在折叠后消失）。
-        if !next_keys.is_superset(&keys) {
+        if !update.keys().all(|key| next_update.contains_key(key)) {
             break;
         }
         text = next_text;
-        keys = next_keys;
+        update = next_update;
         end += 1;
     }
     if end == start {
@@ -232,44 +234,31 @@ fn tool_run_at(rows: &[CanonicalEventRow], start: usize) -> Option<(usize, Value
     Some((end, canonical_event_wire(&rows[end])))
 }
 
-/// raw `update` 对象的键集（读不出来返回 `None` ⇒ 不折）。
-fn raw_update_keys(row: &CanonicalEventRow) -> Option<std::collections::BTreeSet<String>> {
-    let raw: Value = serde_json::from_str(&row.raw_payload_json).ok()?;
-    let update = raw.get("update")?.as_object()?;
-    Some(update.keys().cloned().collect())
-}
-
 /// 工具拍正文：**先读 raw 的 `update.content[*].text`**（与工作台投影读的就是这份 wire 一致），
 /// 退化到 typed 的 `tool.contentBlocks[*].content.text`。两份都读不出来返回 `None` ⇒ 不折。
-fn tool_beat_text(row: &CanonicalEventRow) -> Option<String> {
-    if let Ok(raw) = serde_json::from_str::<Value>(&row.raw_payload_json) {
-        if let Some(text) = content_parts_text(raw.pointer("/update/content")) {
-            return Some(text);
-        }
+fn tool_beat_text(row: &CanonicalEventRow) -> Option<Cow<'_, str>> {
+    if let Some(text) = content_parts_text(row.raw_payload.pointer("/update/content")) {
+        return Some(text);
     }
     let typed = row.typed_payload.as_ref()?;
     content_parts_text(typed.pointer("/tool/contentBlocks"))
 }
 
 /// `[{text}]`（wire content）与 `[{content:{text}}]`（contentBlocks）两种形状的正文拼接。
-fn content_parts_text(value: Option<&Value>) -> Option<String> {
-    let parts = value?.as_array()?;
-    let mut text = String::new();
-    let mut found = false;
-    for part in parts {
-        let candidate = part
-            .get("text")
+fn content_parts_text(value: Option<&Value>) -> Option<Cow<'_, str>> {
+    let mut parts = value?.as_array()?.iter().filter_map(|part| {
+        part.get("text")
             .and_then(Value::as_str)
-            .or_else(|| part.pointer("/content/text").and_then(Value::as_str));
-        if let Some(candidate) = candidate {
-            text.push_str(candidate);
-            found = true;
-        }
+            .or_else(|| part.pointer("/content/text").and_then(Value::as_str))
+    });
+    let mut text = Cow::Borrowed(parts.next()?);
+    for part in parts {
+        text.to_mut().push_str(part);
     }
-    found.then_some(text)
+    Some(text)
 }
 
-fn segment_to_json(segment: &Segment) -> Value {
+fn segment_to_json(segment: Segment) -> Value {
     match segment {
         Segment::Run {
             event_type,
@@ -286,10 +275,10 @@ fn segment_to_json(segment: &Segment) -> Value {
             object.insert("seqStart".into(), json!(seq_start));
             object.insert("seqEnd".into(), json!(seq_end));
             if let Some(value) = identity {
-                object.insert("identity".into(), value.clone());
+                object.insert("identity".into(), value);
             }
-            object.insert("text".into(), json!(text));
-            object.insert("occurredAt".into(), json!(occurred_at));
+            object.insert("text".into(), Value::String(text));
+            object.insert("occurredAt".into(), Value::String(occurred_at));
             object.insert("markdown".into(), json!(markdown));
             Value::Object(object)
         }
@@ -307,23 +296,31 @@ fn segment_to_json(segment: &Segment) -> Value {
             object.insert("seqStart".into(), json!(seq_start));
             object.insert("seqEnd".into(), json!(seq_end));
             object.insert("foldedCount".into(), json!(folded_count));
-            object.insert("occurredAt".into(), json!(occurred_at));
+            object.insert("occurredAt".into(), Value::String(occurred_at));
             if let Some(value) = identity {
-                object.insert("identity".into(), value.clone());
+                object.insert("identity".into(), value);
             }
             // 末拍的整行 canonical 事件（EVT-01，与 `event` 段同形状）：读侧原样展开成
             // 一个信封，投影与「逐拍行」等价（累积式判据保证了这点）。
-            object.insert("event".into(), event.clone());
+            object.insert("event".into(), event);
             Value::Object(object)
         }
-        Segment::Event(value) => json!({ "kind": "event", "event": value }),
+        Segment::Event(value) => {
+            let mut object = json!({ "kind": "event" });
+            object["event"] = value;
+            object
+        }
     }
 }
 
 /// segments 规范化序列化的 sha256 hex（构建与 L3 裁剪校验共用同一字节源）。
 fn segments_sha256(segments: &Value) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(segments.to_string().as_bytes());
+    {
+        let mut writer = BufWriter::new(&mut hasher);
+        serde_json::to_writer(&mut writer, segments).expect("JSON Value writes to SHA256");
+        writer.flush().expect("SHA256 writer is infallible");
+    }
     format!("{:x}", hasher.finalize())
 }
 
@@ -347,7 +344,7 @@ pub fn fold_turn_rows(rows: &[CanonicalEventRow]) -> TurnFold {
 /// 方案一变，同一批行重折出的 segments 就不同——裁剪若不认方案，旧单元（v1）会永远
 /// 报 `ShaMismatch` 而**一条也删不掉**（安全但让迁移停摆）。这里显式认两个方案：
 /// `v1` = 只折相邻 delta；`v2`（=`None`，视为当前）额外折累积式工具拍。
-/// **未知方案**返回空 sha（必然与单元的 sha 不等）⇒ 裁剪保留行并跳过，绝不误删。
+/// **未知方案**返回空 sha 表示无法验证，裁剪必须保留行并跳过。
 pub fn fold_turn_rows_with_scheme(rows: &[CanonicalEventRow], scheme: Option<&str>) -> TurnFold {
     let allow_tool_runs = match scheme {
         Some(TURN_UNIT_FOLD_SCHEME_V1) => false,
@@ -361,7 +358,7 @@ pub fn fold_turn_rows_with_scheme(rows: &[CanonicalEventRow], scheme: Option<&st
     };
     let segments_value = Value::Array(
         fold_segments(rows, allow_tool_runs)
-            .iter()
+            .into_iter()
             .map(segment_to_json)
             .collect(),
     );
@@ -383,7 +380,7 @@ pub fn build_turn_unit_row(
         .first()
         .map(|row| row.sequence)
         .unwrap_or(terminal.sequence);
-    let typed_payload = json!({
+    let mut typed_payload = json!({
         "aggregateKind": TURN_UNIT_AGGREGATE_KIND,
         "seqStart": seq_start,
         "seqEnd": terminal.sequence,
@@ -394,8 +391,8 @@ pub fn build_turn_unit_row(
             "eventType": terminal.event_type,
             "occurredAt": terminal.occurred_at,
         },
-        "segments": fold.segments,
     });
+    typed_payload["segments"] = fold.segments;
     let owner_key = &terminal.owner_key;
     let mut provenance = json!({
         "origin": terminal.provenance_origin,
@@ -424,11 +421,10 @@ pub fn build_turn_unit_row(
         "eventType": TURN_UNIT_EVENT_TYPE,
         "payloadVersion": 1,
         "schemaVersion": 1,
-        "typedPayload": typed_payload,
         "rawPayload": { "kind": "turn-unit" },
         "provenance": provenance,
     });
-    let mut row = parse_canonical_event(&event_json)?;
+    let mut row = parse_canonical_event_with_typed(&event_json, || Some(typed_payload))?;
     row.rollup_seq_start = Some(seq_start);
     row.rollup_seq_end = Some(terminal.sequence);
     Ok(row)
@@ -660,6 +656,35 @@ mod tests {
             fold_turn_rows(&rows).content_sha256,
             fold_turn_rows(&changed).content_sha256,
             "正文变化必须反映到 sha256"
+        );
+    }
+
+    #[test]
+    fn both_fold_schemes_hash_the_original_json_bytes() {
+        let multiline = "中文\n\t\\\"".repeat(2000);
+        let rows = [
+            user(1, &multiline),
+            tool_beat(2, "call", "x"),
+            tool_beat(3, "call", "xy"),
+            terminal(4),
+        ];
+        for scheme in [TURN_UNIT_FOLD_SCHEME_V1, TURN_UNIT_FOLD_SCHEME] {
+            let fold = fold_turn_rows_with_scheme(&rows, Some(scheme));
+            let reference = Sha256::digest(fold.segments.to_string().as_bytes());
+            assert_eq!(fold.content_sha256, format!("{reference:x}"));
+        }
+    }
+
+    #[test]
+    fn rollup_redacts_owned_segments_from_legacy_rows() {
+        let mut first = user(1, "legacy");
+        first.typed_payload = Some(json!({"apiKey": "fixture", "text": "legacy"}));
+        let rows = [first, terminal(2)];
+        let unit = build_turn_unit_row(&rows[1], &rows, 3).unwrap();
+        let payload = unit.typed_payload.unwrap();
+        assert_eq!(
+            payload["segments"][0]["event"]["typedPayload"],
+            json!({"apiKeyRedacted": true, "text": "legacy"})
         );
     }
 

@@ -1,10 +1,30 @@
 // #267 性能守卫：渲染缓存命中/逐出/失败缓存的行为钉子（node 环境，无 DOM 依赖）。
 // #271 CI 修复：导入改指纯模块 mathMarkup.ts——经 mathRender.solid.tsx 转入会把
 // 组件文件拖进主 tsconfig 的 React JSX 检查（class/innerHTML TS2322）。
-import { describe, expect, it } from 'vitest'
+import temml from 'temml'
+import { describe, expect, it, vi } from 'vitest'
 import { renderMathMarkup } from '../mathMarkup.ts'
 
 describe('#267 renderMathMarkup 结果缓存', () => {
+  it('charges generated MathML to the budget and leaves room for small cached formulas', () => {
+    const engine = vi.spyOn(temml, 'renderToString').mockReturnValue('m'.repeat(300_000))
+    try {
+      renderMathMarkup('budget-first', false)
+      renderMathMarkup('budget-second', false)
+      renderMathMarkup('budget-second', false)
+      expect(engine).toHaveBeenCalledTimes(2)
+      renderMathMarkup('budget-first', false)
+      expect(engine).toHaveBeenCalledTimes(3)
+
+      const oversized = 'm'.repeat(600_000)
+      engine.mockReturnValue(oversized)
+      expect(renderMathMarkup('budget-oversized', true)).toBe(oversized)
+      renderMathMarkup('budget-first', false)
+      renderMathMarkup('budget-oversized', true)
+      expect(engine).toHaveBeenCalledTimes(5)
+    } finally { engine.mockRestore() }
+  })
+
   it('同输入第二次调用命中缓存（返回同一字符串实例）', () => {
     const first = renderMathMarkup('a+b', false)
     const second = renderMathMarkup('a+b', false)

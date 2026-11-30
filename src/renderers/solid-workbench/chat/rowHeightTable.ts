@@ -16,7 +16,7 @@ export interface RowHeightEntry {
 
 export interface RowHeightTable {
   /** 行集合换代：与旧 keys 求最长公共前缀定位脏起点；缺失尺寸用 estimateFor 播种。 */
-  setKeys(keys: readonly string[], estimateFor: (key: string) => number): void
+  setKeys(keys: readonly string[], estimateFor: (key: string, index: number) => number): void
   /** 播种估算：已有条目（无论来源）一律不覆写。 */
   seedEstimate(key: string, size: number): void
   /**
@@ -99,7 +99,7 @@ export function createRowHeightTable(): RowHeightTable {
         // 已退役行的尺寸条目**保留**在 sizes 里（不随行集收缩丢弃）——回滚重挂时
         // 直接命中实测，这就是 D7 改口径①的机制载体。条目上限 = 会话中出现过的
         // 唯一行数，与 DOM 常驻无关。
-        if (!sizes.has(key)) sizes.set(key, { size: estimateFor(key), source: 'estimated' })
+        if (!sizes.has(key)) sizes.set(key, { size: estimateFor(key, index), source: 'estimated' })
       }
       offsets.length = keys.length + 1
       offsets[0] = 0

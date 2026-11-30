@@ -107,7 +107,6 @@ export function PlainMessageList(props: PlainMessageListProps) {
   const heightTable = createRowHeightTable()
   const [geometryRevision, bumpGeometry] = createSignal(0)
   let scrollMarginPx = 0
-  let lastMaterializedKeys = new Set<string>()
   /** 引擎几何同步（scrollMargin 重测 + 占位符高度失效），按帧批处理。 */
   const geometrySync = createFrameTask(() => {
     measureScrollMargin()
@@ -120,14 +119,13 @@ export function PlainMessageList(props: PlainMessageListProps) {
     scrollMarginPx = container.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop
   }
   // 字符总量随 setItems 一次算好（virtualActive 高频调用，不每次全列表求和）。
-  // 字符数按 key 缓存：P57 S2-R3 引用相等门要求未变化行的 descriptor getter 零读取，
-  // 所以只在「行内容真正变化/新行首次出现」时读一次 descriptor。
-  const charsByKey = new Map<string, number>()
+  // Immutable items carry their own character counts, including when a retired key returns.
+  const charsByItem = new WeakMap<MessageListItem, number>()
   const charsOf = (item: MessageListItem): number => {
-    const cached = charsByKey.get(item.key)
+    const cached = charsByItem.get(item)
     if (cached !== undefined) return cached
     const length = item.descriptor.renderMessage.message.content?.length ?? 0
-    charsByKey.set(item.key, length)
+    charsByItem.set(item, length)
     return length
   }
   const totalCharsOfItems = (props.initialItems ?? []).reduce((sum, item) => sum + charsOf(item), 0)
@@ -182,22 +180,23 @@ export function PlainMessageList(props: PlainMessageListProps) {
     readonly row: StableMessageListRow
     readonly index: number
   }
-  const cellByKey = new Map<string, RenderedCell>()
+  let materialized = new Map<string, RenderedCell>()
   const rendered = createMemo<readonly RenderedCell[]>(() => {
     geometryRevision()
-    if (!virtualActive()) return []
+    if (!virtualActive()) { materialized.clear(); return [] }
     const all = untrack(rows)
     const cells: RenderedCell[] = []
+    const nextMaterialized = new Map<string, RenderedCell>()
     for (const virtualItem of virtualizer.getVirtualItems()) {
       const row = all[virtualItem.index]
       if (!row) continue
-      const existing = cellByKey.get(row.key)
-      if (existing && existing.index === virtualItem.index) { cells.push(existing); continue }
-      const cell: RenderedCell = { row, index: virtualItem.index }
-      cellByKey.set(row.key, cell)
+      const existing = materialized.get(row.key)
+      const cell = existing?.row === row && existing.index === virtualItem.index
+        ? existing : { row, index: virtualItem.index }
+      nextMaterialized.set(row.key, cell)
       cells.push(cell)
     }
-    lastMaterializedKeys = new Set(cells.map(cell => cell.row.key))
+    materialized = nextMaterialized
     return cells
   })
   /** 列表内联 padding：首行之前（含窗外历史）与末行之后（含尾外未来内容）的空档。 */
@@ -289,61 +288,64 @@ export function PlainMessageList(props: PlainMessageListProps) {
 
   const port: MessageListPort = {
     setItems(nextItems) {
-      if (destroyed || nextItems === untrack(items)) return
+      const previousItems = untrack(items)
+      if (destroyed || nextItems === previousItems) return
       const previousRows = untrack(rows)
-      const appendCount = nextItems.length - previousRows.length
-      const isSmallAppend = appendCount > 0 && appendCount <= MAX_ANIMATED_APPEND_ROWS
-        && previousRows.every((row, index) => nextItems[index]?.key === row.key)
-      const animateAppend = isSmallAppend && (props.animateEntry?.() ?? true)
-      // Streaming updates usually keep every key in place. Build a lookup only
-      // when reconciliation encounters an insertion, removal or reorder.
-      let previousRowsByKey: Map<string, StableMessageListRow> | undefined
-      let changed = false
-      const contentChanged: Array<{ key: string; item: MessageListItem }> = []
-      const nextRows = nextItems.map((item, index) => {
-        const existing = previousRows[index]?.key === item.key ? previousRows[index]
-          : (previousRowsByKey ??= new Map(previousRows.map(row => [row.key, row]))).get(item.key)
-        if (!existing) {
-          changed = true
-          const entering = animateAppend && !seenKeys.has(item.key)
-          seenKeys.add(item.key)
-          return createStableMessageListRow(item, entering)
+      const samePosition = (item: MessageListItem, index: number) =>
+        item === previousItems[index] || item.key === previousRows[index]?.key
+      const sameOrder = nextItems.length === previousItems.length && nextItems.every(samePosition)
+      const wasVirtual = virtualActive()
+      const contentChanged: MessageListItem[] = []
+      let nextRows = previousRows
+      let totalChars = untrack(charsTotal)
+      if (sameOrder) {
+        for (let index = 0; index < nextItems.length; index++) {
+          const item = nextItems[index]!
+          const previous = previousItems[index]!
+          if (item === previous) continue
+          totalChars += charsOf(item) - charsOf(previous)
+          previousRows[index]!.update(item)
+          contentChanged.push(item)
         }
-        // 顺序/裁剪也是结构变化；同 key 且同序才允许沿用既有行。
-        if (index >= previousRows.length || previousRows[index].key !== item.key) changed = true
-        // P57 S2-R3：引用相等门——当前 item 与行已应用的 item 全等时跳过 signal 写入，
-        // 零成本通过（上层 items memo 的 per-key 复用保证未变化行引用稳定）。
-        if (!existing.isCurrent(item)) {
-          existing.update(item)
-          changed = true
-          contentChanged.push({ key: existing.key, item })
+        if (contentChanged.length === 0) return
+      } else {
+        const appendCount = nextItems.length - previousRows.length
+        const animateAppend = appendCount > 0 && appendCount <= MAX_ANIMATED_APPEND_ROWS
+          && (props.animateEntry?.() ?? true) && previousRows.every((_, i) => samePosition(nextItems[i]!, i))
+        let previousByKey: Map<string, StableMessageListRow> | undefined
+        let reused = false
+        nextRows = nextItems.map((item, index) => {
+          const row = samePosition(item, index) ? previousRows[index]
+            : (previousByKey ??= new Map(previousRows.map(value => [value.key, value]))).get(item.key)
+          if (!row) {
+            const entering = animateAppend && !seenKeys.has(item.key)
+            seenKeys.add(item.key)
+            return createStableMessageListRow(item, entering)
+          }
+          reused = true
+          if (!row.isCurrent(item)) { row.update(item); contentChanged.push(item) }
+          return row
+        })
+        if (!reused && previousRows.length > 0) {
+          heightTable.reset()
+          if (wasVirtual) virtualizer.measure()
         }
-        return existing
-      })
-      if (!changed && nextItems.length === previousRows.length) return
-      // 整体换代（冷开/切换会话）：清理上一会话的退役条目（chars/cell wrapper/行高表
-      // 退役实测），防跨会话只增不减（审查 P2-3）。引擎 itemSizeCache 一并清空——
-      // 新会话的行尚未实测，量随用随建。
-      const previousKeys = new Set(previousRows.map(row => row.key))
-      if (previousRows.length > 0 && !nextItems.some(item => previousKeys.has(item.key))) {
-        charsByKey.clear()
-        cellByKey.clear()
-        heightTable.reset()
-        if (virtualActive()) virtualizer.measure()
+        totalChars = nextItems.reduce((sum, item) => sum + charsOf(item), 0)
       }
-      // 内容变化的行使字符缓存失效，重新计入总量（未变化行走缓存，零 descriptor 读取）
-      for (const { key } of contentChanged) charsByKey.delete(key)
-      setCharsTotal(nextItems.reduce((sum, item) => sum + charsOf(item), 0))
+      setCharsTotal(totalChars)
       setItems(nextItems)
-      // 先定窗口再换行集：反过来会让一次渲染用旧窗口渲染新列表，把首行卸掉又挂回来（DOM 身份断）。
-      reconcileMountWindow(nextItems)
-      setRows(nextRows)
+      // Establish the window before publishing rows. A pinned short list must finish
+      // mounting when the user starts scrolling during its initial expansion.
+      if (!sameOrder || (!virtualActive() && untrack(mounted) < nextItems.length)) {
+        reconcileMountWindow(nextItems)
+      }
+      if (!sameOrder) setRows(nextRows)
       if (virtualActive()) {
-        // 估算层随行集与内容更新；实测层归引擎（key 化缓存跨换代保留）
-        const itemByKey = new Map(nextItems.map(item => [item.key, item]))
-        heightTable.setKeys(nextRows.map(row => row.key), key => estimateRowHeight(itemByKey.get(key)!))
-        for (const { key, item } of contentChanged) {
-          heightTable.refreshAfterContentChange(key, estimateRowHeight(item), lastMaterializedKeys.has(key))
+        if (!sameOrder || !wasVirtual || heightTable.count !== nextItems.length) {
+          heightTable.setKeys(nextRows.map(row => row.key), (_key, index) => estimateRowHeight(nextItems[index]!))
+        }
+        for (const item of contentChanged) {
+          heightTable.refreshAfterContentChange(item.key, estimateRowHeight(item), materialized.has(item.key))
         }
         geometrySync.schedule()
       }
@@ -434,6 +436,8 @@ export function PlainMessageList(props: PlainMessageListProps) {
       contentObserver?.disconnect()
       contentObserver = undefined
       rowElements.clear()
+      materialized.clear()
+      seenKeys.clear()
       setItems([])
       setRows([])
       container?.replaceChildren()

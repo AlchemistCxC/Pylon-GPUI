@@ -582,6 +582,48 @@ impl EventService {
             })?
     }
 
+    /// Fetch only the first compact successor of each requested sequence. A
+    /// single rolled-up row can serve multiple hits without crossing IPC twice.
+    pub async fn search_rows(
+        &self,
+        owner_key: String,
+        mut sequences: Vec<i64>,
+        cap_typed_payload: bool,
+    ) -> Result<Vec<CanonicalEventRow>, EventError> {
+        if sequences.len() > 8 || sequences.iter().any(|&seq| seq < 1) {
+            return Err(EventError::Invalid(
+                "expected at most eight positive search sequences".into(),
+            ));
+        }
+        let repo = self.repo.clone();
+        tokio::task::spawn_blocking(move || {
+            sequences.sort_unstable();
+            sequences.dedup();
+            let mut rows = std::collections::BTreeMap::new();
+            let mut covered_through = 0;
+            for sequence in sequences {
+                if sequence <= covered_through {
+                    continue;
+                }
+                let page = repo.load_events_compact_page(&owner_key, Some(sequence - 1), 1)?;
+                if let Some(mut row) = page.events.into_iter().next() {
+                    // Only a persisted unit has the same content from every
+                    // matching cursor. A read-folded delta batch can be a suffix.
+                    if row.event_type == crate::turn_rollup::TURN_UNIT_EVENT_TYPE {
+                        covered_through = row.sequence;
+                    }
+                    cap_typed_payload_row(&mut row, cap_typed_payload);
+                    rows.insert(row.sequence, row);
+                }
+            }
+            Ok(rows.into_values().collect())
+        })
+        .await
+        .map_err(|error| {
+            EventError::Unavailable(format!("event repo search read failed: {error}"))
+        })?
+    }
+
     /// B6 / #445：跨 owner 内容搜索命中行（前端定向拉行 + 投影复核的数据源）。
     pub async fn search_hits(
         &self,

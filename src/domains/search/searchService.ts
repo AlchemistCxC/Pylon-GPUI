@@ -3,7 +3,7 @@
  *
  * A1-c P5/B6 + #445：Tauri 模式两阶段 canonical 搜索——后端 evt_search 在
  * raw/typed payload + eventType 上 LIKE 出**命中行**（owner 定位 + sequence，limit 50），
- * 前端按 owner 分组后对命中行定向 `evt_load_compact` 拉行 → projectMessagesFromCanonical
+ * 前端按 owner 分组后对命中行分批经 `evt_search_rows` 拉行 → projectMessagesFromCanonical
  * → 消息文本精确复核。匹配与命中同源（投影复核），IPC 从「候选 owner 全量流」降为
  * 「命中行集」。browser 模式回退本地快照扫描（snapshotSearch）。
  */
@@ -12,8 +12,8 @@ import { useIdentityStore, type Session } from '../identity/identityStore.ts'
 import { getMessageSearchSource } from '../chat/messageSearchIndex.ts'
 import { toCanonicalOwnerKey } from '../events/eventSchema.ts'
 import { projectMessagesFromCanonical } from '../events/messageProjection.ts'
-import type { CanonicalEventRow } from '../events/canonicalEventRow.ts'
 import {
+  loadCanonicalSearchRows,
   tauriCanonicalEventRepository,
   type CanonicalEventSearchHit,
 } from '../../infrastructure/events/canonicalEventRepository.ts'
@@ -34,41 +34,28 @@ export async function searchAllMessagesTauri(query: string): Promise<{ results: 
   if (!needle) return { results: [], truncated: false }
   const sessions = useIdentityStore.getState().sessions
   const repository = tauriCanonicalEventRepository()
-  const sessionByOwner = new Map<string, Session>()
-  for (const session of sessions) {
-    sessionByOwner.set(toCanonicalOwnerKey({
-      profileId: session.profileId,
-      agentId: session.agentId,
-      localSessionId: session.source,
-    }), session)
-  }
-  // 阶段 1：后端命中行（payload/eventType；recall 与候选 owner 版一致）
   const hits: CanonicalEventSearchHit[] = await repository.searchHits(needle, BACKEND_SEARCH_LIMIT)
-  // 阶段 2：按 owner 分组去重 sequence，定向单行 compact 读（单元覆盖的行由
-  // compact 语义解析出单元行）→ 该 owner 行集合流投影 → 消息搜索文本精确复核。
+  if (hits.length === 0) return { results: [], truncated: false }
   const sequencesByOwner = new Map<string, number[]>()
   for (const hit of hits) {
     const ownerKey = toCanonicalOwnerKey(hit)
-    const sequences = sequencesByOwner.get(ownerKey) ?? []
-    if (!sequences.includes(hit.sequence)) sequences.push(hit.sequence)
-    sequencesByOwner.set(ownerKey, sequences)
+    const sequences = sequencesByOwner.get(ownerKey)
+    if (sequences) sequences.push(hit.sequence)
+    else sequencesByOwner.set(ownerKey, [hit.sequence])
+  }
+  const sessionByOwner = new Map<string, Session>()
+  for (const session of sessions) {
+    const key = toCanonicalOwnerKey({
+      profileId: session.profileId, agentId: session.agentId, localSessionId: session.source,
+    })
+    if (sequencesByOwner.has(key)) sessionByOwner.set(key, session)
   }
   const results: SearchHitUi[] = []
   const snippetFor = createSearchSnippetMatcher(needle)
   for (const [ownerKey, sequences] of sequencesByOwner) {
     const session = sessionByOwner.get(ownerKey)
     if (!session) continue
-    const rowBySequence = new Map<number, CanonicalEventRow>()
-    await Promise.all(sequences.map(async sequence => {
-      // Failures belong to the caller's retry state; incomplete reads must not
-      // masquerade as a successful search with missing matches.
-      const page = await repository.listCompact(ownerKey, sequence - 1, 1)
-      const row = page.events[0]
-      if (row) rowBySequence.set(row.sequence, row)
-    }))
-    if (rowBySequence.size === 0) continue
-    const rows = [...rowBySequence.values()].sort((a, b) => a.sequence - b.sequence)
-    // #81 L2：投影读走 compact 语义（单元展开在 effectiveCanonicalProjectionEvents 内完成）。
+    const rows = await loadCanonicalSearchRows(ownerKey, sequences)
     const messages = projectMessagesFromCanonical(rows)
     for (const message of messages) {
       const snippet = snippetFor(getMessageSearchSource(message))

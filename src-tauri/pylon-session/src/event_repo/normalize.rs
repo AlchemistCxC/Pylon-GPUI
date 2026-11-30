@@ -369,6 +369,15 @@ pub(super) fn normalize_kernel_event(
 /// payloadVersion 版本化、occurred_at/received_at 存在、raw_payload 恒存、
 /// eventId 与 owner+sequence 推导一致性（rule 1）。unknown eventType 原样接受。
 pub fn parse_canonical_event(value: &serde_json::Value) -> Result<CanonicalEventRow, EventError> {
+    parse_canonical_event_with_typed(value, || value.get("typedPayload").cloned())
+}
+
+/// Rollups already own their typed payload. Validate the same header and transfer that
+/// payload through the same redaction policy without cloning the complete segment tree.
+pub(crate) fn parse_canonical_event_with_typed(
+    value: &serde_json::Value,
+    typed_payload: impl FnOnce() -> Option<serde_json::Value>,
+) -> Result<CanonicalEventRow, EventError> {
     let mut problems: Vec<String> = Vec::new();
     let obj = match value.as_object() {
         Some(obj) => obj,
@@ -552,9 +561,7 @@ pub fn parse_canonical_event(value: &serde_json::Value) -> Result<CanonicalEvent
         event_type,
         payload_version,
         identity: obj.get("identity").cloned(),
-        typed_payload: obj
-            .get("typedPayload")
-            .cloned()
+        typed_payload: typed_payload()
             .map(|value| redact_journal_credentials(value, interaction_payload)),
         raw_payload,
         raw_payload_json,
