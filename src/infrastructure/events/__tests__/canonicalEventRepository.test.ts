@@ -11,7 +11,7 @@ vi.mock('@tauri-apps/api/core', async () => {
   return tauriCoreMock((...args: unknown[]) => invokeMock(...args))
 })
 
-import { asCanonicalEventRepositoryError, loadCanonicalEventRange, loadCanonicalEventsIncremental, tauriCanonicalEventRepository } from '../canonicalEventRepository'
+import { asCanonicalEventRepositoryError, loadCanonicalSearchRows, loadCanonicalEventRange, loadCanonicalEventsIncremental, tauriCanonicalEventRepository } from '../canonicalEventRepository'
 import type { CanonicalEventRow } from '../../../domains/events/canonicalEventRow.ts'
 import type { CanonicalEventType } from '../../../domains/events/eventSchema'
 
@@ -340,4 +340,14 @@ describe('loadCanonicalEventsIncremental（#81 L1 双读修复）', () => {
     expect(incremental.map(row => row.sequence)).toEqual([1, 2])
     expect(fake.loadAll).toHaveBeenCalledTimes(1)
   })
+})
+
+it('rechecks a compact delta suffix at the next batch boundary', async () => {
+  const first = { ...event(9, 'assistant.text.delta.batch'), typedPayload: { seqSpan: [1, 9], foldedCount: 9, text: 'long' } }
+  const last = { ...event(9, 'assistant.text.delta'), typedPayload: { text: 'suffix' } }
+  invokeMock.mockReset()
+  invokeMock.mockResolvedValueOnce([first]).mockResolvedValueOnce([last])
+  const result = await loadCanonicalSearchRows(OWNER_KEY, [9, 2, 1, 3, 4, 5, 6, 7, 8, 8])
+  expect(invokeMock).toHaveBeenCalledTimes(2)
+  expect(result.map(row => row.typedPayload)).toEqual([{ text: 'suffix' }])
 })

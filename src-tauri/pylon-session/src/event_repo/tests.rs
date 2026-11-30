@@ -2075,10 +2075,8 @@ fn paging_queries_use_primary_key_range_seek_and_span_index() {
     );
     let spans = plan_for(
         &conn,
-        "EXPLAIN QUERY PLAN SELECT rollup_seq_start, rollup_seq_end FROM canonical_events
-         WHERE owner_key = ?1 AND event_type = ?2 AND rollup_seq_end >= ?3
-           AND rollup_seq_start IS NOT NULL AND rollup_seq_end IS NOT NULL",
-        &[&owner, &"turn.unit", &0_i64],
+        &format!("EXPLAIN QUERY PLAN {}", super::repo::COMPACT_SPANS_SQL),
+        &[&owner, &0_i64, &20_i64],
     );
     assert!(
         spans.contains("idx_canonical_events_rollup_spans"),
@@ -2629,6 +2627,57 @@ fn compact_delta(text: &str) -> serde_json::Value {
 
 /// 逐页走完整库，行集合（事件类型 + sequence + 折叠跨度）与一次性读逐位相同。
 #[test]
+fn compact_pages_match_interval_union_with_nested_reordered_and_empty_spans() {
+    let repo = repo();
+    let rows: Vec<_> = (1..=24)
+        .map(|seq| {
+            parse_canonical_event(&event_json(
+                "peri",
+                "s",
+                seq,
+                "user.message",
+                serde_json::json!({}),
+            ))
+            .unwrap()
+        })
+        .collect();
+    let owner = &rows[0].owner_key;
+    repo.append_events(&rows, None).unwrap();
+    {
+        let conn = repo.conn.lock().unwrap();
+        for (unit, start, end) in [
+            (12, 7, 10),
+            (15, 3, 6),
+            (18, 5, 13),
+            (22, 14, 14),
+            (23, 17, 16),
+        ] {
+            conn.execute(
+                "UPDATE canonical_events SET event_type = 'turn.unit', rollup_seq_start = ?3,
+                    rollup_seq_end = ?4 WHERE owner_key = ?1 AND sequence = ?2",
+                params![owner, unit, start, end],
+            )
+            .unwrap();
+        }
+    }
+    let expected = [1, 2, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24];
+    for limit in [1, 2, 5, 24] {
+        let mut cursor = None;
+        let mut visible = Vec::new();
+        loop {
+            let page = repo.load_events_compact_page(owner, cursor, limit).unwrap();
+            visible.extend(page.events.into_iter().map(|row| row.sequence));
+            let Some(next) = page.next_after_sequence else {
+                break;
+            };
+            assert!(cursor.is_none_or(|previous| next > previous));
+            cursor = Some(next);
+        }
+        assert_eq!(visible, expected, "limit={limit}");
+    }
+}
+
+#[test]
 fn compact_page_walk_equals_one_shot_read() {
     let repo = repo();
     let owner_key = paged_compact_fixture(&repo, compact_delta);
@@ -2727,6 +2776,39 @@ fn compact_page_keeps_delta_runs_whole_across_page_boundaries() {
         }
     }
     assert_eq!(spans, one_shot_spans, "页边界不得把 run 切碎");
+}
+
+#[tokio::test]
+async fn batched_search_matches_individual_compact_reads_including_delta_suffixes() {
+    let service = EventService::in_memory().unwrap();
+    let key = paged_compact_fixture(&service.repo, compact_delta);
+    for sequences in [
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
+        vec![10, 3, 4, 3, 7, 11, 15, 20],
+    ] {
+        let mut sorted = sequences.clone();
+        sorted.sort_unstable();
+        let mut expected = std::collections::BTreeMap::new();
+        for seq in sorted {
+            let page = service
+                .load_events_compact_page(key.clone(), Some(seq - 1), 1, true)
+                .await
+                .unwrap();
+            if let Some(row) = page.events.into_iter().next() {
+                expected.insert(row.sequence, row);
+            }
+        }
+        let rows = service
+            .search_rows(key.clone(), sequences, true)
+            .await
+            .unwrap();
+        assert_eq!(rows, expected.into_values().collect::<Vec<_>>());
+    }
+    assert!(service
+        .search_rows(key.clone(), vec![1; 9], true)
+        .await
+        .is_err());
+    assert!(service.search_rows(key, vec![0], true).await.is_err());
 }
 
 /// 分页读同样只在 service 层收口 typed 载荷（单元行仍豁免）。

@@ -975,6 +975,20 @@ pub(crate) async fn evt_load_compact(
         .map_err(PylonError::from)
 }
 
+/// Load a bounded set of compact search matches for one owner.
+#[tauri::command]
+pub(crate) async fn evt_search_rows(
+    state: tauri::State<'_, AppState>,
+    owner_key: String,
+    sequences: Vec<i64>,
+    cap_typed_payload: Option<bool>,
+) -> Result<Vec<CanonicalEventRow>, PylonError> {
+    require_event_service(&state)?
+        .search_rows(owner_key, sequences, cap_typed_payload.unwrap_or(true))
+        .await
+        .map_err(PylonError::from)
+}
+
 /// #81 L3：裁剪迁移（应用关闭时调用）。budget_ms 控制单次预算（逐 turn 单事务，
 /// 可暂停/续跑）；`trim_rolledup` 保留策略关闭时只报告不删行。全部完成后 VACUUM。
 #[tauri::command]

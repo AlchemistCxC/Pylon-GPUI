@@ -96,6 +96,7 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool {
         crate::session::evt_draft_discard,
         crate::session::evt_export_raw,
         crate::session::evt_search,
+        crate::session::evt_search_rows,
         crate::session::evt_load_compact,
         crate::external_history::external_history_scan,
         crate::external_history::external_history_import,

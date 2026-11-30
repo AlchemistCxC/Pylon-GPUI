@@ -49,6 +49,7 @@ pub use draft::{
 };
 pub use error::EventError;
 pub use fold::{row_input_span_width, MAX_FOLDED_CHUNKS, MAX_FOLD_BYTES};
+pub(crate) use normalize::parse_canonical_event_with_typed;
 pub use normalize::{canonical_event_wire, parse_canonical_event};
 // `EventRepo` 的 crate 内直接消费者（del01/03/05 审计模块）均为 cfg(test)，
 // 非 test 构建下本 re-export 无使用点，属预期。
