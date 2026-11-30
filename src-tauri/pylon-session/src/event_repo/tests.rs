@@ -764,6 +764,84 @@ fn rollup_trim_pauses_on_budget_and_resumes() {
     assert!(!again.vacuumed);
 }
 
+/// #762：含坏跨度的旧单元永久跳过，下一次有界调用继续处理后续有效单元。
+#[test]
+fn rollup_trim_marks_invalid_span_and_advances_without_deleting_its_rows() {
+    let owner = r#"["p1","peri","local:s1"]"#;
+    for (start, end, typed) in [
+        (None, None, None),
+        (None, None, Some(r#"{"seqStart":1}"#)),
+        (Some(2), Some(1), None),
+        (Some(0), Some(2), None),
+        (Some(1), Some(3), None),
+    ] {
+        let repo = repo();
+        for text in ["first", "second"] {
+            repo.ingest_kernel_event(kernel_input(compact_delta(text)))
+                .unwrap();
+            repo.ingest_kernel_event(kernel_input(serde_json::json!({
+                "update": { "sessionUpdate": "done" }
+            })))
+            .unwrap();
+        }
+        repo.conn.lock().unwrap().execute(
+            "UPDATE canonical_events SET rollup_seq_start=?2, rollup_seq_end=?3, typed_payload=?4
+             WHERE owner_key=?1 AND sequence=3",
+            params![owner, start, end, typed],
+        ).unwrap();
+        // 下一单元的列也未回填，但其 typed payload 仍含有效跨度。
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE canonical_events SET rollup_seq_start=NULL, rollup_seq_end=NULL
+             WHERE owner_key=?1 AND sequence=6",
+                [owner],
+            )
+            .unwrap();
+        let first_turn = || {
+            repo.list_events(owner, None, 16)
+                .unwrap()
+                .events
+                .into_iter()
+                .filter(|row| row.sequence <= 3)
+                .collect::<Vec<_>>()
+        };
+        let original = first_turn();
+        assert_eq!(original.len(), 3);
+        let first = repo.rollup_trim(Some(0)).unwrap();
+        assert_eq!(
+            (
+                first.processed_units,
+                first.mismatch_units,
+                first.remaining_units
+            ),
+            (1, 1, 1)
+        );
+        let second = repo.rollup_trim(Some(0)).unwrap();
+        assert_eq!(
+            (
+                second.processed_units,
+                second.trimmed_units,
+                second.remaining_units
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(first_turn(), original);
+        let state: String = repo
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM rollup_migration_state WHERE owner_key=?1 AND unit_event_id=?2",
+                params![owner, format!("{owner}#3")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "mismatch");
+    }
+}
+
 /// #81 L3：行已删除（claim 后崩溃 / 部分删除）→ 续跑只补标记，不重复不丢失。
 #[test]
 fn rollup_trim_resume_when_rows_already_gone() {
@@ -847,6 +925,40 @@ fn rollup_trim_keeps_rows_on_sha_mismatch() {
     let again = repo.rollup_trim(None).unwrap();
     assert_eq!(again.mismatch_units, 0, "mismatch 永久跳过不重试");
     assert_eq!(again.remaining_units, 0);
+}
+
+#[test]
+fn rollup_trim_keeps_source_rows_for_unknown_scheme_with_empty_hash() {
+    let repo = repo();
+    let owner = r#"["p1","peri","local:s1"]"#;
+    repo.ingest_kernel_event(kernel_input(compact_delta("source")))
+        .unwrap();
+    repo.ingest_kernel_event(kernel_input(serde_json::json!({
+        "update": { "sessionUpdate": "done" }
+    })))
+    .unwrap();
+    repo.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE canonical_events SET typed_payload=json_set(typed_payload,
+            '$.foldScheme', 'unknown-scheme', '$.contentSha256', '')
+         WHERE owner_key=?1 AND event_type='turn.unit'",
+            [owner],
+        )
+        .unwrap();
+    let original = repo.list_events(owner, None, 8).unwrap().events;
+    let report = repo.rollup_trim(Some(0)).unwrap();
+    assert_eq!(
+        (
+            report.mismatch_units,
+            report.trimmed_units,
+            report.remaining_units
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(repo.list_events(owner, None, 8).unwrap().events, original);
+    assert_eq!(repo.rollup_trim(Some(0)).unwrap().processed_units, 0);
 }
 
 /// #81 L3：空 journal 上裁剪为 no-op（不 VACUUM）。
@@ -2065,9 +2177,8 @@ fn paging_queries_use_primary_key_range_seek_and_span_index() {
     );
     let metadata = plan_for(
         &conn,
-        "EXPLAIN QUERY PLAN SELECT sequence, event_type FROM canonical_events
-         WHERE owner_key = ?1 AND sequence > ?2 ORDER BY sequence ASC LIMIT ?3",
-        &[&owner, &0_i64, &5_i64],
+        &format!("EXPLAIN QUERY PLAN {}", super::repo::COMPACT_METADATA_SQL),
+        &[&owner, &0_i64],
     );
     assert!(
         metadata.contains("sequence>?"),
@@ -2894,6 +3005,19 @@ fn long_covered_stretch_fixture(repo: &EventRepo) -> String {
 fn compact_page_walk_survives_scan_budget_exhausted_by_covered_rows() {
     let repo = repo();
     let owner_key = long_covered_stretch_fixture(&repo);
+    // 记下既有物理窗口的游标，检查整页仅定位一次主键，包括只有覆盖行的空页。
+    for (limit, expected_cursor) in [(1, 1032), (50, 1456), (100, 1836)] {
+        let page = repo
+            .load_events_compact_page(&owner_key, None, limit)
+            .unwrap();
+        assert!(page.events.is_empty());
+        assert_eq!(page.next_after_sequence, Some(expected_cursor));
+        let conn = repo.conn.lock().unwrap();
+        let statement = conn
+            .prepare_cached(super::repo::COMPACT_METADATA_SQL)
+            .unwrap();
+        assert_eq!(statement.reset_status(rusqlite::StatementStatus::Run), 1);
+    }
     let one_shot = repo.load_events_compact(&owner_key).unwrap();
     assert_eq!(one_shot.len(), 1, "语料只有一个单元行可见");
     assert_eq!(

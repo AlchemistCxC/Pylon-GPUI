@@ -35,6 +35,9 @@ const MAX_SEQUENCE_SQL: &str = "SELECT MAX(sequence) FROM canonical_events WHERE
 /// #81 L2：终结边界查询（上一 turn 的 terminal/unit 最大 sequence）。
 const LAST_TURN_BOUNDARY_SQL: &str = "SELECT COALESCE(MAX(sequence), 0) FROM canonical_events
      WHERE owner_key = ?1 AND event_type IN ('turn.completed', 'turn.failed', 'turn.unit') AND sequence < ?2";
+pub(super) const COMPACT_METADATA_SQL: &str =
+    "SELECT sequence, event_type = 'turn.unit' FROM canonical_events
+     WHERE owner_key = ?1 AND sequence > ?2 ORDER BY sequence";
 pub(super) const COMPACT_SPANS_SQL: &str =
     "SELECT rollup_seq_start, rollup_seq_end FROM canonical_events
      WHERE owner_key = ?1 AND event_type = 'turn.unit'
@@ -116,9 +119,7 @@ fn compact_visible_sequences(
 ) -> Result<Vec<i64>, EventError> {
     let mut uncovered: BTreeSet<i64> = batch
         .iter()
-        .filter_map(|&(seq, unit)| {
-            (!unit && covered_through.is_none_or(|end| seq > end)).then_some(seq)
-        })
+        .filter_map(|&(seq, unit)| (!unit).then_some(seq))
         .collect();
     if let (Some(&first), Some(&last)) = (uncovered.first(), uncovered.last()) {
         let mut stmt = conn.prepare_cached(COMPACT_SPANS_SQL)?;
@@ -814,15 +815,9 @@ impl EventRepo {
         let mut scan_budget: usize = limit * 8 + 1024;
         let mut extend_budget: usize = MAX_FOLDED_CHUNKS + 2;
         let mut scan_exhausted = false;
-        let mut stmt = conn
-            .prepare_cached(
-                // 有游标时 `sequence > ?2` 走主键范围 seek；无游标用 i64::MIN 兜底，
-                // 与原 `(?2 IS NULL OR ...)` 等价（#664：该谓词曾让每页从 owner 首行扫起）。
-                "SELECT sequence, event_type = 'turn.unit' FROM canonical_events
-                 WHERE owner_key = ?1 AND sequence > ?2
-                 ORDER BY sequence ASC LIMIT ?3",
-            )
-            .map_err(EventError::from)?;
+        // 一个读快照只定位一次主键。两个扫描预算依次消费同一个前向游标。
+        let mut stmt = conn.prepare_cached(COMPACT_METADATA_SQL)?;
+        let mut metadata = stmt.query(params![owner_key, after_sequence.unwrap_or(i64::MIN)])?;
 
         // 把候选行补到 `target` 行为止（或扫描到 journal 末尾）。返回时 `cursor` 指向
         // 最后一个**被扫描过**的 sequence（含被覆盖行），`scan_exhausted` 表示到头。
@@ -834,30 +829,26 @@ impl EventRepo {
                                  scan_exhausted: &mut bool|
          -> Result<(), EventError> {
             while rows.len() < target && !*scan_exhausted && *budget > 0 {
-                let window = i64::try_from(target.saturating_sub(rows.len()) + 1).unwrap_or(1);
-                let batch: Vec<(i64, bool)> = stmt
-                    .query_map(
-                        params![owner_key, cursor.unwrap_or(i64::MIN), window],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .map_err(EventError::from)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(EventError::from)?;
-                if batch.is_empty() {
-                    *scan_exhausted = true;
-                    break;
+                let window = target - rows.len() + 1;
+                let mut batch = Vec::new();
+                for _ in 0..window {
+                    let Some(row) = metadata.next()? else {
+                        *scan_exhausted = true;
+                        break;
+                    };
+                    let sequence: i64 = row.get(0)?;
+                    let unit: bool = row.get(1)?;
+                    *cursor = Some(sequence);
+                    *budget = budget.saturating_sub(1);
+                    // 预算按物理行扣除。已知覆盖的普通行无需再进入分配与跨度筛选。
+                    if unit || covered_through.is_none_or(|end| sequence > end) {
+                        batch.push((sequence, unit));
+                    }
                 }
-                let short_window = batch.len() < usize::try_from(window).unwrap_or(1);
-                *budget = budget.saturating_sub(batch.len());
-                *cursor = batch.last().map(|entry| entry.0);
-                let wanted =
-                    compact_visible_sequences(&conn, owner_key, batch, &mut covered_through)?;
-                if !wanted.is_empty() {
+                if !batch.is_empty() {
+                    let wanted =
+                        compact_visible_sequences(&conn, owner_key, batch, &mut covered_through)?;
                     rows.extend(query_events_by_sequence(&conn, owner_key, &wanted)?);
-                }
-                if short_window {
-                    *scan_exhausted = true;
-                    break;
                 }
             }
             Ok(())
@@ -887,6 +878,7 @@ impl EventRepo {
                 &mut scan_exhausted,
             )?;
         }
+        drop(metadata);
         drop(stmt);
         conn.commit()?;
         // 4) 定页长：到头 → 整份交付（无游标）；否则取窗口内最后一个已闭合 run 的末行。
@@ -1016,29 +1008,28 @@ impl EventRepo {
         owner_key: &str,
         unit: &CanonicalEventRow,
     ) -> Result<RollupUnitOutcome, EventError> {
-        let span = match (unit.rollup_seq_start, unit.rollup_seq_end) {
-            (Some(start), Some(end)) => (start, end),
-            // 迁移回填前的防御分支：从 typedPayload JSON 解析
-            _ => {
-                // 与"缺 seqStart/seqEnd"同口径：防御分支一律保留行并永久跳过，
-                // 不得让整个迁移卡死（审核 P1：缺 typedPayload 曾直接 Err）。
-                let Some(typed) = unit.typed_payload.clone() else {
-                    return Ok(RollupUnitOutcome::ShaMismatch);
-                };
-                let start = typed.get("seqStart").and_then(serde_json::Value::as_i64);
-                let end = typed.get("seqEnd").and_then(serde_json::Value::as_i64);
-                match (start, end) {
-                    (Some(start), Some(end)) => (start, end),
-                    _ => return Ok(RollupUnitOutcome::ShaMismatch),
-                }
-            }
-        };
+        let span = unit.rollup_seq_start.zip(unit.rollup_seq_end).or_else(|| {
+            // 旧库未回填跨度列时使用单元内的元数据。
+            let typed = unit.typed_payload.as_ref()?;
+            Some((
+                typed.get("seqStart")?.as_i64()?,
+                typed.get("seqEnd")?.as_i64()?,
+            ))
+        });
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| EventError::Unavailable("event repo lock poisoned".into()))?;
         let tx = conn.transaction().map_err(EventError::from)?;
-        let rows = query_event_rows(&tx, owner_key, span.0, span.1)?;
+        let Some((start, end)) =
+            span.filter(|&(start, end)| start >= 1 && start <= end && end < unit.sequence)
+        else {
+            // #762：永久跳过必须落库，否则下一次 claim 仍会选中同一坏单元。
+            Self::mark_rollup_state(&tx, owner_key, &unit.event_id, "mismatch")?;
+            tx.commit()?;
+            return Ok(RollupUnitOutcome::ShaMismatch);
+        };
+        let rows = query_event_rows(&tx, owner_key, start, end)?;
         if rows.is_empty() {
             // 续跑：行已删除（上次运行在标记前中断）→ 只补标记
             Self::mark_rollup_state(&tx, owner_key, &unit.event_id, "trimmed")?;
@@ -1059,7 +1050,8 @@ impl EventRepo {
             .as_ref()
             .and_then(|typed| typed.get("contentSha256"))
             .and_then(serde_json::Value::as_str);
-        if expected != Some(rebuilt.content_sha256.as_str()) {
+        // 未知方案的空串表示无法重折。旧行里即使也存了空串，仍无可核验的摘要。
+        if rebuilt.content_sha256.is_empty() || expected != Some(rebuilt.content_sha256.as_str()) {
             // 折叠前后文本等价校验失败：保留行（不丢弃），永久跳过并计入
             Self::mark_rollup_state(&tx, owner_key, &unit.event_id, "mismatch")?;
             tx.commit().map_err(EventError::from)?;
@@ -1067,7 +1059,7 @@ impl EventRepo {
         }
         tx.prepare_cached("DELETE FROM canonical_events WHERE owner_key = ?1 AND sequence >= ?2 AND sequence <= ?3")
             .map_err(EventError::from)?
-            .execute(params![owner_key, span.0, span.1])
+            .execute(params![owner_key, start, end])
             .map_err(EventError::from)?;
         Self::mark_rollup_state(&tx, owner_key, &unit.event_id, "trimmed")?;
         tx.commit().map_err(EventError::from)?;

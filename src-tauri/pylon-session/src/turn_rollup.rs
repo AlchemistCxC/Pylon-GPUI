@@ -344,7 +344,7 @@ pub fn fold_turn_rows(rows: &[CanonicalEventRow]) -> TurnFold {
 /// 方案一变，同一批行重折出的 segments 就不同——裁剪若不认方案，旧单元（v1）会永远
 /// 报 `ShaMismatch` 而**一条也删不掉**（安全但让迁移停摆）。这里显式认两个方案：
 /// `v1` = 只折相邻 delta；`v2`（=`None`，视为当前）额外折累积式工具拍。
-/// **未知方案**返回空 sha（必然与单元的 sha 不等）⇒ 裁剪保留行并跳过，绝不误删。
+/// **未知方案**返回空 sha 表示无法验证，裁剪必须保留行并跳过。
 pub fn fold_turn_rows_with_scheme(rows: &[CanonicalEventRow], scheme: Option<&str>) -> TurnFold {
     let allow_tool_runs = match scheme {
         Some(TURN_UNIT_FOLD_SCHEME_V1) => false,
