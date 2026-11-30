@@ -54,6 +54,7 @@ fn migrate_fresh_db_to_current_version_without_message_tables() {
         "canonical_events",
         "canonical_draft_fragments",
         "rollup_migration_state",
+        "rollup_pending_units",
         "session_state_snapshots",
     ] {
         assert!(
@@ -160,6 +161,93 @@ fn v16_upgrade_adds_rollup_span_index_without_losing_canonical_history() {
     drop(conn);
     drop(upgraded);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn v17_queue_backfill_preserves_history_and_tracks_only_unfinished_units() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    // v17's event and progress schemas are unchanged in v18.
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+        .unwrap();
+    conn.execute_batch(SCHEMA_SQL).unwrap();
+    conn.execute_batch(
+        "PRAGMA user_version = 17;
+         INSERT INTO canonical_events(owner_key, sequence, client_generation, occurred_at,
+             received_at, event_type, payload_version, raw_payload, created_at)
+         VALUES ('a#甲',1,1,'t','t','user.message',1,'{}',1),
+                ('a#甲',2,1,'t','t','turn.unit',1,'{}',2),
+                ('a#甲',10,1,'t','t','turn.unit',1,'{}',3),
+                ('a#甲',11,1,'t','t','turn.unit',1,'{}',4),
+                ('b',2,1,'t','t','turn.unit',1,'{}',5);
+         INSERT INTO rollup_migration_state VALUES
+             ('a#甲','a#甲#2','verifying',7),('a#甲','a#甲#10','trimmed',8),
+             ('a#甲','a#甲#11','mismatch',9);",
+    )
+    .unwrap();
+    conn.pragma_update(None, "application_id", PYLON_APPLICATION_ID)
+        .unwrap();
+    super::migrations::connect(&mut conn).unwrap();
+    let pending = |conn: &Connection| -> Vec<(i64, String)> {
+        conn.prepare(
+            "SELECT sequence, owner_key FROM rollup_pending_units ORDER BY sequence, owner_key",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    assert_eq!(pending(&conn), [(2, "a#甲".into()), (2, "b".into())]);
+    let counts: (i64, i64, i64) = conn.query_row(
+        "SELECT (SELECT count(*) FROM canonical_events), count(*), sum(updated_at) FROM rollup_migration_state",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    ).unwrap();
+    assert_eq!(counts, (5, 3, 24));
+
+    conn.execute_batch(
+        "INSERT INTO rollup_migration_state VALUES ('b','b#2bad','trimmed',12);
+        UPDATE rollup_migration_state SET state='mismatch' WHERE unit_event_id='a#甲#2';
+        DELETE FROM rollup_migration_state WHERE unit_event_id='a#甲#10';
+        UPDATE canonical_events SET event_type='unknown' WHERE owner_key='a#甲' AND sequence=10;
+        UPDATE canonical_events SET event_type='turn.unit' WHERE owner_key='a#甲' AND sequence=1;
+        DELETE FROM canonical_events WHERE owner_key='a#甲' AND sequence=1;",
+    )
+    .unwrap();
+    assert_eq!(pending(&conn), [(2, "b".into())]);
+    conn.execute_batch(
+        "UPDATE rollup_migration_state SET state='verifying' WHERE unit_event_id='a#甲#2'",
+    )
+    .unwrap();
+    assert_eq!(pending(&conn), [(2, "a#甲".into()), (2, "b".into())]);
+    let tx = conn.transaction().unwrap();
+    tx.execute("DELETE FROM canonical_events WHERE owner_key='b'", [])
+        .unwrap();
+    tx.rollback().unwrap();
+    assert_eq!(pending(&conn), [(2, "a#甲".into()), (2, "b".into())]);
+
+    // A legacy imported key can contain a NUL, where SQLite length(TEXT) stops.
+    let legacy_owner = "legacy\0#甲";
+    conn.execute(
+        "UPDATE canonical_events SET owner_key=?1 WHERE owner_key='b'",
+        [legacy_owner],
+    )
+    .unwrap();
+    let legacy_id = format!("{legacy_owner}#2");
+    conn.execute(
+        "INSERT INTO rollup_migration_state VALUES (?1,?2,'trimmed',13)",
+        params![legacy_owner, legacy_id],
+    )
+    .unwrap();
+    assert_eq!(pending(&conn), [(2, "a#甲".into())]);
+    conn.execute(
+        "DELETE FROM rollup_migration_state WHERE owner_key=?1 AND unit_event_id=?2",
+        params![legacy_owner, legacy_id],
+    )
+    .unwrap();
+    assert_eq!(
+        pending(&conn),
+        [(2, "a#甲".into()), (2, legacy_owner.into())]
+    );
 }
 
 #[test]

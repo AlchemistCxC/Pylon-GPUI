@@ -45,13 +45,14 @@ use crate::error::SessionError;
 ///      其余历史（canonical_events/墓碑/快照/user_data.sessions）丢弃重建。
 /// v16：#155 T3 临时片段表；v15 升版只加表，既有 canonical 历史原样保留。
 /// v17：#664 compact 读的 rollup 跨度部分覆盖索引；v15/v16 原位加索引，行不动。
-pub const SCHEMA_VERSION: i64 = 17;
+/// v18：#763 为 L3 裁剪按全局序号建立待处理键，原位回填、保留历史。
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// Pylon 数据库头标识（PRAGMA application_id，'PYLN' 大端）。诊断用途：文件被误认成
 /// 其他应用数据时可据此识别。
 pub const PYLON_APPLICATION_ID: i64 = 0x5059_4C4E;
 
-/// 当前 schema DDL（CREATE IF NOT EXISTS；v15→v17 只加表/索引、不动行，旧于 v15 仍重建）。
+/// 当前 schema DDL（基础对象；v18 待处理索引与触发器在 rollup_queue.sql）。
 /// - session_state_snapshots：usage/commands 等可恢复快照（不是历史存储）。
 /// - user_data：versioned Profile/Session/activeProfileId（与会话同库）。
 /// - deleted_sessions：DEL-02 owner/deletion state tombstone（deleting/deleted）。
