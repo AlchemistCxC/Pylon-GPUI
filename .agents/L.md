@@ -25,3 +25,4 @@
 - [Codex] #753 全量复验追加：Vitest 项目分类、interfaceModeScenes 与 FileSheetView 集成用例，及搜索片段使用的 messageSearchIndex。
 
 - [Codex] 遗留 issue 清理，分支 codex/backlog-memory，独立工作树 D:/Projects/pylon-backlog-memory。并行文件域为聊天输入与侧栏（#699/#700/#708/#410）、模式与预设及皮肤（#266/#607/#615）、Browser 与 WebView 性能取证（#610/#614/#567）；主线负责预测与内核、内存基准、整体验证及记录。
+ - [Codex] #761 第二轮性能施工，codex/perf-round-two。并行域为投影冷重放、渲染/流式显示、Rust 存储与 IPC；主线负责启动与资源生命周期、同负载复测、原生验收、门禁与 PR。
