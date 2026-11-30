@@ -4,6 +4,7 @@ use super::*;
 /// v8 message 三表与 v11/v12 archive 名一并列出——重建不区分「归档中」与「active」，
 /// 旧数据一律不搬迁（ADR-0008「老数据我一个都不要了」）。
 const LEGACY_DROP_TABLES: &[&str] = &[
+    "rollup_pending_units",
     "canonical_events",
     "canonical_draft_fragments",
     "rollup_migration_state",
@@ -25,12 +26,13 @@ const LEGACY_DROP_TABLES: &[&str] = &[
 const USER_DATA_PRESERVED_KEYS: &[&str] = &["profiles"];
 
 /// #155 T2（v15）：原位升版来源集合——`user_version` 在此集合内的库做原位增量迁移
-/// （v15→v16 加表、v16→v17 加索引，均不触碰既有行）；其余旧版本（>0 且不在集合内）
+/// （v16 加表、v17 加索引、v18 建立并回填裁剪候选键）；其余旧版本（>0 且不在集合内）
 /// 一律走 ADR-0008「老数据全丢重建」。不复活逐版本迁移链：每个新增原位升级都要显式
 /// 把来源版本登记进来，否则该版本会被重建（丢历史）。
-const IN_PLACE_UPGRADE_SOURCES: &[i64] = &[15, 16];
+const IN_PLACE_UPGRADE_SOURCES: &[i64] = &[15, 16, 17];
 
 const SCHEMA_MANIFEST: &[(&str, &[&str])] = &[
+    ("rollup_pending_units", &["sequence", "owner_key"]),
     (
         "canonical_events",
         &[
@@ -167,6 +169,22 @@ fn validate_schema_objects(conn: &Connection) -> Result<(), SessionError> {
             problems.push(format!("missing index {index}"));
         }
     }
+    let queue_objects: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE
+         (type = 'view' AND name = 'rollup_eligible_units') OR
+         (type = 'trigger' AND name IN ('rollup_queue_event_insert','rollup_queue_event_delete',
+         'rollup_queue_event_update','rollup_queue_state_insert','rollup_queue_state_delete',
+         'rollup_queue_state_update'))",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(repo_err)?;
+    if queue_objects != 7
+        || primary_key_columns(conn, "rollup_pending_units")? != ["sequence", "owner_key"]
+    {
+        problems.push("missing or invalid ordered rollup queue objects".into());
+    }
     // v15：主键形状钉死——(owner_key, sequence) WITHOUT ROWID 聚簇取代 v14 的
     // event_id 主键 + UNIQUE(owner_key, sequence) + idx_session_seq 三棵重复 btree。
     if primary_key_columns(conn, "canonical_events")? != ["owner_key", "sequence"] {
@@ -241,8 +259,7 @@ fn validate_quick_check(conn: &Connection) -> Result<(), SessionError> {
     }
 }
 
-/// v16 有三条路：建库、v15 原位加 draft 表、user_version < 15 重建（不搬迁
-/// 旧历史）。v15→v16 不触碰已存在的 canonical 行（ADR-0026）。
+/// 三种路径：建库、v15–v17 原位升级、v15 前按 ADR-0008 重建。原位升级保留已有 canonical 行。
 ///
 /// 重建保留面：`user_data` 的 `profiles` 行（配置）与 `retention_policy` 行（设置）；
 /// 其余历史（canonical_events、墓碑、状态快照、user_data.sessions 会话列表、
@@ -306,6 +323,10 @@ fn migrate(conn: &mut Connection) -> Result<(), SessionError> {
         }
     }
     tx.execute_batch(SCHEMA_SQL).map_err(repo_err)?;
+    tx.execute_batch(include_str!("rollup_queue.sql"))
+        .map_err(repo_err)?;
+    tx.execute_batch("INSERT OR IGNORE INTO rollup_pending_units SELECT sequence, owner_key FROM rollup_eligible_units")
+        .map_err(repo_err)?;
     validate_schema_objects(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(repo_err)?;

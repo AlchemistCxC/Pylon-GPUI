@@ -45,6 +45,15 @@ pub(super) const COMPACT_SPANS_SQL: &str =
 /// v15 存储列序（list/compact/trim 三路共用；尾部 rollup 列为 turn.unit 专用）。
 const EVENT_COLUMNS: &str = "owner_key, remote_session_id, sequence, client_generation, occurred_at, received_at, event_type, payload_version, identity, typed_payload, raw_payload, created_at, provenance, rollup_seq_start, rollup_seq_end";
 
+pub(super) static NEXT_ROLLUP_UNIT_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT {EVENT_COLUMNS} FROM canonical_events
+            WHERE (owner_key, sequence) = (SELECT owner_key, sequence FROM rollup_pending_units
+                                           ORDER BY sequence, owner_key LIMIT 1)"
+        )
+    });
+
 /// v15 瘦身行写入（append/ingest/turn.unit 三路共用）：派生字段在 `map_event_row`
 /// 读侧还原，这里只绑存储 15 列；rollup 覆盖跨度仅 turn.unit 行携带。
 fn execute_insert_event(
@@ -940,12 +949,10 @@ impl EventRepo {
                     break;
                 }
             }
-            let claimed = self.claim_next_rollup_unit()?;
-            let Some((owner_key, unit)) = claimed else {
+            let Some(outcome) = self.trim_next_rollup_unit()? else {
                 break;
             };
             report.processed_units += 1;
-            let outcome = self.trim_one_unit(&owner_key, &unit)?;
             match outcome {
                 RollupUnitOutcome::Trimmed => report.trimmed_units += 1,
                 RollupUnitOutcome::AlreadyGone => report.resumed_units += 1,
@@ -965,49 +972,31 @@ impl EventRepo {
         Ok(report)
     }
 
-    /// 取下一个未处理单元（state 表无 trimmed/mismatch 记录；单事务内落 'verifying'）。
-    fn claim_next_rollup_unit(&self) -> Result<Option<(String, CanonicalEventRow)>, EventError> {
+    /// 先取得写事务，再选头。其他连接可在两个单元之间提交新的更早序号。
+    fn trim_next_rollup_unit(&self) -> Result<Option<RollupUnitOutcome>, EventError> {
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| EventError::Unavailable("event repo lock poisoned".into()))?;
-        let tx = conn.transaction().map_err(EventError::from)?;
-        let sql = format!(
-            "SELECT {EVENT_COLUMNS} FROM canonical_events e
-             WHERE e.event_type = 'turn.unit'
-               AND NOT EXISTS (SELECT 1 FROM rollup_migration_state s
-                               WHERE s.owner_key = e.owner_key AND s.unit_event_id = e.owner_key || '#' || e.sequence
-                                 AND s.state IN ('trimmed', 'mismatch'))
-             ORDER BY e.sequence ASC LIMIT 1"
-        );
-        let mapped = tx
-            .prepare_cached(&sql)
-            .map_err(EventError::from)?
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stored = tx
+            .prepare_cached(&NEXT_ROLLUP_UNIT_SQL)?
             .query_row([], map_event_row)
-            .optional()
-            .map_err(EventError::from)?;
-        let Some(stored) = mapped else {
+            .optional()?;
+        let Some(stored) = stored else {
             return Ok(None);
         };
         let unit = stored.decode()?;
-        let owner_key = unit.owner_key.clone();
-        tx.prepare_cached(
-            "INSERT OR IGNORE INTO rollup_migration_state (owner_key, unit_event_id, state, updated_at)
-             VALUES (?1, ?2, 'verifying', ?3)",
-        )
-        .map_err(EventError::from)?
-        .execute(params![owner_key, unit.event_id, now_millis()])
-        .map_err(EventError::from)?;
-        tx.commit().map_err(EventError::from)?;
-        Ok(Some((owner_key, unit)))
+        let outcome = Self::trim_one_unit(&tx, &unit)?;
+        tx.commit()?;
+        Ok(Some(outcome))
     }
 
-    /// 校验并裁剪单个单元（独立事务；行已被删/校验失败均不删行）。
     fn trim_one_unit(
-        &self,
-        owner_key: &str,
+        tx: &rusqlite::Transaction<'_>,
         unit: &CanonicalEventRow,
     ) -> Result<RollupUnitOutcome, EventError> {
+        let owner_key = &unit.owner_key;
         let span = unit.rollup_seq_start.zip(unit.rollup_seq_end).or_else(|| {
             // 旧库未回填跨度列时使用单元内的元数据。
             let typed = unit.typed_payload.as_ref()?;
@@ -1016,24 +1005,17 @@ impl EventRepo {
                 typed.get("seqEnd")?.as_i64()?,
             ))
         });
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| EventError::Unavailable("event repo lock poisoned".into()))?;
-        let tx = conn.transaction().map_err(EventError::from)?;
         let Some((start, end)) =
             span.filter(|&(start, end)| start >= 1 && start <= end && end < unit.sequence)
         else {
             // #762：永久跳过必须落库，否则下一次 claim 仍会选中同一坏单元。
-            Self::mark_rollup_state(&tx, owner_key, &unit.event_id, "mismatch")?;
-            tx.commit()?;
+            Self::mark_rollup_state(tx, owner_key, &unit.event_id, "mismatch")?;
             return Ok(RollupUnitOutcome::ShaMismatch);
         };
-        let rows = query_event_rows(&tx, owner_key, start, end)?;
+        let rows = query_event_rows(tx, owner_key, start, end)?;
         if rows.is_empty() {
             // 续跑：行已删除（上次运行在标记前中断）→ 只补标记
-            Self::mark_rollup_state(&tx, owner_key, &unit.event_id, "trimmed")?;
-            tx.commit().map_err(EventError::from)?;
+            Self::mark_rollup_state(tx, owner_key, &unit.event_id, "trimmed")?;
             return Ok(RollupUnitOutcome::AlreadyGone);
         }
         // #380-b：重折必须按**单元自己记录的方案**——方案一变，同一批行折出的 segments 就不同，
@@ -1053,16 +1035,14 @@ impl EventRepo {
         // 未知方案的空串表示无法重折。旧行里即使也存了空串，仍无可核验的摘要。
         if rebuilt.content_sha256.is_empty() || expected != Some(rebuilt.content_sha256.as_str()) {
             // 折叠前后文本等价校验失败：保留行（不丢弃），永久跳过并计入
-            Self::mark_rollup_state(&tx, owner_key, &unit.event_id, "mismatch")?;
-            tx.commit().map_err(EventError::from)?;
+            Self::mark_rollup_state(tx, owner_key, &unit.event_id, "mismatch")?;
             return Ok(RollupUnitOutcome::ShaMismatch);
         }
         tx.prepare_cached("DELETE FROM canonical_events WHERE owner_key = ?1 AND sequence >= ?2 AND sequence <= ?3")
             .map_err(EventError::from)?
             .execute(params![owner_key, start, end])
             .map_err(EventError::from)?;
-        Self::mark_rollup_state(&tx, owner_key, &unit.event_id, "trimmed")?;
-        tx.commit().map_err(EventError::from)?;
+        Self::mark_rollup_state(tx, owner_key, &unit.event_id, "trimmed")?;
         Ok(RollupUnitOutcome::Trimmed)
     }
 
@@ -1088,17 +1068,9 @@ impl EventRepo {
             .conn
             .lock()
             .map_err(|_| EventError::Unavailable("event repo lock poisoned".into()))?;
-        let remaining: i64 = conn
-            .prepare_cached(
-                "SELECT COUNT(*) FROM canonical_events e
-                 WHERE e.event_type = 'turn.unit'
-                   AND NOT EXISTS (SELECT 1 FROM rollup_migration_state s
-                                   WHERE s.owner_key = e.owner_key AND s.unit_event_id = e.owner_key || '#' || e.sequence
-                                     AND s.state IN ('trimmed', 'mismatch'))",
-            )
-            .map_err(EventError::from)?
-            .query_row([], |row| row.get(0))
-            .map_err(EventError::from)?;
+        let remaining = conn
+            .prepare_cached("SELECT count(*) FROM rollup_pending_units")?
+            .query_row([], |row| row.get(0))?;
         Ok(remaining)
     }
 

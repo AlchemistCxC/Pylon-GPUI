@@ -103,7 +103,7 @@ fn user_index_names(conn: &Connection) -> Vec<String> {
 }
 
 #[test]
-fn schema_version_is_v17_rollup_index_baseline() {
+fn schema_version_is_v18_ordered_trim_baseline() {
     let conn = audit_db();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -113,8 +113,8 @@ fn schema_version_is_v17_rollup_index_baseline() {
         "user_version 必须等于 SCHEMA_VERSION"
     );
     assert_eq!(
-        version, 17,
-        "审计基线 = v17（#664：compact 跨度部分覆盖索引 idx_canonical_events_rollup_spans；v15/v16 原位加索引保留历史，旧于 v15 的库仍重建）。后续迁移必须显式递增并更新本基线"
+        version, 18,
+        "v18 原位建立裁剪候选键的顺序索引，保留 v15–v17 历史"
     );
 }
 
@@ -129,12 +129,13 @@ fn table_inventory_baseline() {
         "deleted_sessions",
         "retention_policy",
         "rollup_migration_state",
+        "rollup_pending_units",
         "session_state_snapshots",
         "user_data",
     ];
     assert_eq!(
         tables, expected,
-        "DEL-01 审计：v16 active 表清单必须与 SCHEMA_SQL 一致；旧 messages/sessions active names 不得存在"
+        "DEL-01 审计：v18 active 表清单必须与 SCHEMA_SQL 一致；旧 messages/sessions active names 不得存在"
     );
 }
 

@@ -842,6 +842,256 @@ fn rollup_trim_marks_invalid_span_and_advances_without_deleting_its_rows() {
     }
 }
 
+mod ordered_rollup {
+    use super::*;
+    use rusqlite::{Connection, TransactionBehavior};
+    use std::{
+        path::Path,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn with_database(name: &str, run: impl FnOnce(&Path)) {
+        let path = std::env::temp_dir().join(format!(
+            "pylon-ordered-trim-{name}-{}-{}.sqlite3",
+            std::process::id(),
+            now_millis()
+        ));
+        run(&path);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn write_turn(repo: &EventRepo, session: &str) -> String {
+        let inputs = [
+            compact_delta("source"),
+            serde_json::json!({
+                "update": { "sessionUpdate": "done" }
+            }),
+        ]
+        .map(|raw| {
+            let mut input = kernel_input(raw);
+            input.owner = DurableSessionOwner::new("p1", "peri", session);
+            input
+        });
+        let mut result = repo.ingest_kernel_events(inputs.into()).unwrap();
+        let unit = result.events.pop().unwrap();
+        assert_eq!(unit.event_type, crate::turn_rollup::TURN_UNIT_EVENT_TYPE);
+        unit.event_id
+    }
+
+    fn finished_state(conn: &Connection, unit: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT state FROM rollup_migration_state WHERE unit_event_id=?1
+             AND state IN ('trimmed','mismatch')",
+            [unit],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn on_successful_trim(conn: &Connection, action: &str) {
+        for operation in ["INSERT", "UPDATE"] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER observe_trim_{operation} AFTER {operation} ON rollup_migration_state
+                 WHEN NEW.state='trimmed' BEGIN {action}; END"
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn reopen_checks_new_lower_sequence_and_breaks_ties_by_owner() {
+        with_database("reopen", |path| {
+            let writer = EventRepo::open(path).unwrap();
+            let observer = Connection::open(path).unwrap();
+            let mode: String = observer
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
+            let first = write_turn(&writer, "z");
+            let later = write_turn(&writer, "z");
+            {
+                let trimmer = EventRepo::open(path).unwrap();
+                let report = trimmer.rollup_trim(Some(0)).unwrap();
+                assert_eq!((report.trimmed_units, report.remaining_units), (1, 1));
+                assert_eq!(
+                    finished_state(&observer, &first).as_deref(),
+                    Some("trimmed")
+                );
+            }
+            // 暂停时独立 WAL 写连接先写 b 再写 a，两者 sequence=3，均早于 z#6。
+            let b = write_turn(&writer, "b");
+            let a = write_turn(&writer, "a");
+            let b_owner = DurableSessionOwner::new("p1", "peri", "b").key().unwrap();
+            observer
+                .execute(
+                    "INSERT INTO rollup_migration_state(owner_key,unit_event_id,state,updated_at)
+                 VALUES (?1,?2,'verifying',0)
+                 ON CONFLICT(owner_key,unit_event_id) DO UPDATE SET state='verifying'",
+                    params![b_owner, b],
+                )
+                .unwrap();
+            observer.execute(
+                "UPDATE canonical_events SET typed_payload=json_set(typed_payload,'$.contentSha256','bad')
+                 WHERE owner_key=?1 AND event_type='turn.unit'", [&b_owner],
+            ).unwrap();
+            let original = writer.list_events(&b_owner, None, 16).unwrap().events;
+            assert_eq!(original.len(), 3);
+
+            let trimmer = EventRepo::open(path).unwrap();
+            let report = trimmer.rollup_trim(Some(0)).unwrap();
+            assert_eq!((report.trimmed_units, report.remaining_units), (1, 2));
+            assert_eq!(finished_state(&observer, &a).as_deref(), Some("trimmed"));
+            assert_eq!(finished_state(&observer, &b), None);
+            assert_eq!(finished_state(&observer, &later), None);
+
+            let report = trimmer.rollup_trim(Some(0)).unwrap();
+            assert_eq!((report.mismatch_units, report.remaining_units), (1, 1));
+            assert_eq!(finished_state(&observer, &b).as_deref(), Some("mismatch"));
+            assert_eq!(
+                writer.list_events(&b_owner, None, 16).unwrap().events,
+                original
+            );
+            let report = trimmer.rollup_trim(Some(0)).unwrap();
+            assert_eq!((report.trimmed_units, report.remaining_units), (1, 0));
+            assert_eq!(
+                finished_state(&observer, &later).as_deref(),
+                Some("trimmed")
+            );
+        });
+    }
+
+    #[test]
+    fn waiting_writers_choose_the_current_head_without_duplicate_work() {
+        with_database("competing", |path| {
+            let writer = EventRepo::open(path).unwrap();
+            write_turn(&writer, "older");
+            let second = write_turn(&writer, "older");
+            let third = write_turn(&writer, "older");
+            assert_eq!(writer.rollup_trim(Some(0)).unwrap().remaining_units, 2);
+            let trimmers = [
+                EventRepo::open(path).unwrap(),
+                EventRepo::open(path).unwrap(),
+            ];
+            let mut observer = Connection::open(path).unwrap();
+            observer
+                .execute_batch("CREATE TABLE test_trim_order(unit TEXT NOT NULL)")
+                .unwrap();
+            on_successful_trim(
+                &observer,
+                "INSERT INTO test_trim_order VALUES(NEW.unit_event_id)",
+            );
+            let reservation = observer
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let newcomer = thread::scope(|scope| {
+                let (entered, waiting) = mpsc::channel();
+                let mut workers = Vec::new();
+                let mut release = Vec::new();
+                let timeout = Duration::from_secs(10);
+                for trimmer in trimmers {
+                    let (resume, gate) = mpsc::channel();
+                    release.push(resume);
+                    let mut first_wait = Some(entered.clone());
+                    let deadline = Instant::now() + timeout;
+                    trimmer
+                        .conn
+                        .lock()
+                        .unwrap()
+                        .busy_handler(Some(move |_| {
+                            if let Some(entered) = first_wait.take() {
+                                return entered.send(()).is_ok()
+                                    && gate.recv_timeout(timeout).is_ok();
+                            }
+                            thread::yield_now();
+                            Instant::now() < deadline
+                        }))
+                        .unwrap();
+                    workers.push(scope.spawn(move || trimmer.rollup_trim(Some(0))));
+                }
+                drop(entered);
+                // 两个裁剪调用都已在 SQLite 写锁处等待。提交新 owner 前，通道不放行。
+                for _ in 0..2 {
+                    waiting.recv_timeout(timeout).unwrap();
+                }
+                reservation.commit().unwrap();
+                let newcomer = write_turn(&writer, "new");
+                for resume in release {
+                    resume.send(()).unwrap();
+                }
+                for worker in workers {
+                    let r = worker.join().unwrap().unwrap();
+                    assert_eq!(
+                        (r.processed_units, r.trimmed_units, r.resumed_units),
+                        (1, 1, 0)
+                    );
+                }
+                newcomer
+            });
+            let order: Vec<String> = observer
+                .prepare("SELECT unit FROM test_trim_order ORDER BY rowid")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(order, [newcomer, second]);
+            assert_eq!(finished_state(&observer, &third), None);
+            assert_eq!(writer.count_remaining_rollup_units().unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn failed_final_state_write_rolls_back_source_rows_and_allows_retry() {
+        with_database("rollback", |path| {
+            let writer = EventRepo::open(path).unwrap();
+            let unit = write_turn(&writer, "recover");
+            let owner = DurableSessionOwner::new("p1", "peri", "recover")
+                .key()
+                .unwrap();
+            let observer = Connection::open(path).unwrap();
+            let trimmer = EventRepo::open(path).unwrap();
+            let original = writer.list_events(&owner, None, 8).unwrap().events;
+            let state = || {
+                observer
+                    .query_row(
+                        "SELECT state FROM rollup_migration_state WHERE unit_event_id=?1",
+                        [&unit],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .unwrap()
+            };
+            let before = state();
+            on_successful_trim(
+                &observer,
+                "SELECT RAISE(ABORT, 'fixture final state failure')",
+            );
+            let error = trimmer.rollup_trim(Some(0)).unwrap_err();
+            assert!(
+                error.to_string().contains("fixture final state failure"),
+                "{error}"
+            );
+            assert_eq!(writer.count_remaining_rollup_units().unwrap(), 1);
+            assert_eq!(
+                writer.list_events(&owner, None, 8).unwrap().events,
+                original
+            );
+            assert_eq!(state(), before);
+
+            observer
+                .execute_batch("DROP TRIGGER observe_trim_INSERT; DROP TRIGGER observe_trim_UPDATE")
+                .unwrap();
+            let report = trimmer.rollup_trim(Some(0)).unwrap();
+            assert_eq!((report.trimmed_units, report.remaining_units), (1, 0));
+            assert_eq!(state().as_deref(), Some("trimmed"));
+            assert_eq!(writer.list_events(&owner, None, 8).unwrap().events.len(), 1);
+        });
+    }
+}
+
 /// #81 L3：行已删除（claim 后崩溃 / 部分删除）→ 续跑只补标记，不重复不丢失。
 #[test]
 fn rollup_trim_resume_when_rows_already_gone() {
@@ -2174,6 +2424,17 @@ fn paging_queries_use_primary_key_range_seek_and_span_index() {
     assert!(
         list_cursor.contains("sequence<?"),
         "list_events 游标分支必须走主键范围 seek，实际 plan: {list_cursor}"
+    );
+    let next = plan_for(
+        &conn,
+        &format!("EXPLAIN QUERY PLAN {}", *super::repo::NEXT_ROLLUP_UNIT_SQL),
+        &[],
+    );
+    assert!(
+        next.contains("rollup_pending_units")
+            && next.contains("SEARCH canonical_events USING PRIMARY KEY")
+            && !next.contains("TEMP B-TREE"),
+        "裁剪应从已排序的队首按主键读取单元：{next}"
     );
     let metadata = plan_for(
         &conn,
