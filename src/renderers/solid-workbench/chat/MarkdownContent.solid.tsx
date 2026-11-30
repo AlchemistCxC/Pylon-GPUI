@@ -1,6 +1,6 @@
 /** @jsxImportSource solid-js */
 import { Dynamic } from 'solid-js/web'
-import { For, Index, Show, createEffect, createMemo, createResource, createSignal, onCleanup, onMount, untrack, type JSX } from 'solid-js'
+import { For, Index, Show, createEffect, createMemo, createRenderEffect, createResource, createSignal, onCleanup, onMount, untrack, type JSX } from 'solid-js'
 import { highlightCode } from '../../../domains/chat/codeHighlight.ts'
 import { sanitizeHtml } from '../../../domains/chat/htmlSanitizer.ts'
 import { isPlainTextContent } from '../../../domains/chat/markdownFastPath.ts'
@@ -286,22 +286,45 @@ function StreamingMarkdownBlock(props: { row: StreamingBlockRow; streaming: () =
  *
  * **刻意不折叠**（用户 2026-09-20 裁决：流式期要能看着它继续长）。它是**过渡态**——
  * 回合结束后走 markdown 解析路径，由 #208 的头部折叠接管；因此"不限量"的窗口只覆盖
- * 生成期。真机实测 372 行 / 1.18 万字符的块在流式期 0 条 long task，常见规模下代价可忽略；
- * 若将来出现极端长块导致 DOM 膨胀，再引入高上限兜底（而不是直接改为折叠）。
+ * 生成期。已完成的行按位置复用 DOM；仍在增长的末行有独立信号。
  */
 function StreamingCodeBlock(props: { language: () => string | undefined; code: () => string; typing?: () => boolean }) {
-  const lines = () => props.code().split(String.fromCharCode(10))
+  // Only the last slot is null; its DOM reads the live tail until a newline
+  // gives that slot its final string (which may itself be empty).
+  const [lines, setLines] = createSignal<readonly (string | null)[]>([])
+  const [tail, setTail] = createSignal('')
+  let previous: string | undefined
+  let tailStart = 0
+
+  createRenderEffect(() => {
+    const code = props.code()
+    const appendedFrom = previous !== undefined && code.startsWith(previous) ? previous.length : -1
+    previous = code
+    if (appendedFrom >= 0 && code.indexOf('\n', appendedFrom) < 0) {
+      setTail(code.slice(tailStart))
+      return
+    }
+
+    // Appends can only complete lines starting at the old tip. A rewind or
+    // replacement may change any line, including when the line count is equal.
+    const changed: (string | null)[] = code.slice(appendedFrom >= 0 ? tailStart : 0).split('\n')
+    const last = changed.at(-1)!
+    changed[changed.length - 1] = null
+    tailStart = code.length - last.length
+    setTail(last)
+    setLines(current => appendedFrom >= 0 ? [...current.slice(0, -1), ...changed] : changed)
+  })
   return (
     <div
       class="term-code-block"
       data-streaming-code="true"
       data-language={props.language()}
     >
-      <Index each={lines()}>{(line, index) => (
+      <Index each={lines()}>{line => (
         <div class="term-code-line">
           <span class="term-code-gutter">│ </span>
-          <span class="term-code-text">{line() || String.fromCharCode(160)}
-            {props.typing && <Show when={props.typing() && index === lines().length - 1}><TypingCursor /></Show>}
+          <span class="term-code-text">{(line() ?? tail()) || '\u00a0'}
+            {props.typing && <Show when={line() === null && props.typing()}><TypingCursor /></Show>}
           </span>
         </div>
       )}</Index>

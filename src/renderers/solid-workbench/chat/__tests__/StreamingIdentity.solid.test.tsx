@@ -68,6 +68,32 @@ describe('C00 streaming root identity (1000 chunks)', () => {
     expect(lines[1]?.querySelector('.term-typewriter-cursor')).not.toBeNull()
   })
 
+  it('preserves code rows as chunks complete lines, replace the body, or rewind', () => {
+    const fence = '```ts\r\n'
+    const [text, setText] = createSignal(fence)
+    const result = render(() => <MarkdownContent text={text()} streaming />)
+    const rows = () => [...result.container.querySelectorAll('.term-code-text')]
+    const first = rows()[0]
+    for (const body of ['鲸', '鲸🐳', '鲸🐳\r\n二', '鲸🐳\r\n二三', '鲸🐳\r\n二三\r\n\r\n末']) {
+      const previous = rows()
+      setText(fence + body)
+      const current = rows()
+      expect(current.map(row => row.textContent)).toEqual(body.split('\r\n').map(line => line || '\u00a0'))
+      previous.forEach((row, index) => expect(current[index]).toBe(row))
+      expect(result.container.querySelectorAll('.term-typewriter-cursor')).toHaveLength(1)
+      expect(current.at(-1)?.querySelector('.term-typewriter-cursor')).not.toBeNull()
+    }
+    for (const body of ['甲\r\n甲\r\n乙\r\n丙', '短', '']) {
+      setText(fence + body)
+      expect(rows()[0]).toBe(first)
+      expect(rows().map(row => row.textContent)).toEqual(body.split('\r\n').map(line => line || '\u00a0'))
+      expect(result.container.querySelector('.term-typewriter-cursor')).toBeNull()
+    }
+    setText(fence + '重启')
+    expect(first).toHaveTextContent('重启')
+    expect(first?.querySelector('.term-typewriter-cursor')).not.toBeNull()
+  })
+
   it('marks a newly stable list once while preserving an earlier stable heading', async () => {
     const [state, setState] = createSignal({ text: '# 已稳定\n\n- 第一项', streaming: true })
     const result = render(() => <MarkdownContent text={state().text} streaming={state().streaming} />)
