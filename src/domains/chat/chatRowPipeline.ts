@@ -196,30 +196,23 @@ export function buildChatRowDescriptorsIncremental(
 }
 
 /**
- * #441-A：`buildChatRowDescriptors` 的单槽引用门，键是三元组（prepared / lookups /
+ * #441-A：`buildChatRowDescriptors` 的组件内单槽缓存，键是三元组（prepared / lookups /
  * searchMatchId）。上游 `prepareMessagesOf` 与 `messageLookupsOf` 在 messages 引用未变时
  * 返回同引用 ⇒ 本门随之命中，descriptors 不再每发布分配 N 个对象。中段行变更时上游引用
  * 必然换代，门自动失效——「只有尾部变」不必成立，这里不依赖任何尾部不变式。
  * 门未命中时走 #441-B 的增量构建（memo 携带上一次的 prepared/descriptors/lookups）。
  */
-let descriptorsMemo: {
-  readonly prepared: readonly RenderMessage[]
-  readonly lookups: MessageLookups
-  readonly searchMatchId: string | undefined
-  readonly out: readonly ChatRowDescriptor[]
-} | undefined
-
-export function chatRowDescriptorsOf(
-  preparedMessages: readonly RenderMessage[],
-  messageLookups: MessageLookups,
-  searchMatchId: string | undefined,
-): readonly ChatRowDescriptor[] {
-  const memo = descriptorsMemo
-  if (memo !== undefined && memo.prepared === preparedMessages && memo.lookups === messageLookups
-    && memo.searchMatchId === searchMatchId) return memo.out
-  const out = buildChatRowDescriptorsIncremental(preparedMessages, messageLookups, searchMatchId, memo === undefined
-    ? undefined
-    : { renderMessages: memo.prepared, descriptors: memo.out, lookups: memo.lookups, searchMatchId: memo.searchMatchId })
-  descriptorsMemo = { prepared: preparedMessages, lookups: messageLookups, searchMatchId, out }
-  return out
+export function createChatRowProjector() {
+  let previous: PreviousDescriptors | undefined
+  return function chatRowDescriptorsOf(
+    preparedMessages: readonly RenderMessage[],
+    messageLookups: MessageLookups,
+    searchMatchId: string | undefined,
+  ): readonly ChatRowDescriptor[] {
+    if (previous?.renderMessages === preparedMessages && previous.lookups === messageLookups
+      && previous.searchMatchId === searchMatchId) return previous.descriptors
+    const descriptors = buildChatRowDescriptorsIncremental(preparedMessages, messageLookups, searchMatchId, previous)
+    previous = { renderMessages: preparedMessages, lookups: messageLookups, searchMatchId, descriptors }
+    return descriptors
+  }
 }

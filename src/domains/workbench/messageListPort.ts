@@ -64,27 +64,23 @@ export function createMessageListItems(descriptors: readonly ChatRowDescriptor[]
  * #441-A：外层再套一道 (previous, descriptors) 双键引用门——descriptors 引用未变
  * （上游 `chatRowDescriptorsOf` 命中）时连 per-key 的 Map 构建与逐行比较都省掉。
  */
-let itemsMemo: {
-  readonly previous: readonly MessageListItem[]
-  readonly descriptors: readonly ChatRowDescriptor[]
-  readonly out: readonly MessageListItem[]
-} | undefined
+const descriptorsByItems = new WeakMap<readonly MessageListItem[], readonly ChatRowDescriptor[]>()
 
 export function reuseMessageListItems(
   previous: readonly MessageListItem[],
   descriptors: readonly ChatRowDescriptor[],
 ): readonly MessageListItem[] {
-  const memo = itemsMemo
   // 组件稳态是「上一拍的输出原样喂回当 previous」：out === previous 且 descriptors 未变
   // ⇒ 纯函数输出必等，直接复用。（键在 out 而不是 previous：记 previous 会永远差一拍，
   // 每次喂回的都是上一次的 out，永远不等于上一次的输入。）
-  if (memo !== undefined && memo.out === previous && memo.descriptors === descriptors) return memo.out
-  const previousByKey = new Map(previous.map(item => [item.key, item]))
+  if (descriptorsByItems.get(previous) === descriptors) return previous
+  const previousByKey = new Map<string, MessageListItem>()
+  for (const item of previous) previousByKey.set(item.key, item)
   const out = descriptors.map(descriptor => {
     const match = previousByKey.get(descriptor.key)
     if (match !== undefined && isSameChatRowDescriptor(match.descriptor, descriptor)) return match
     return { key: descriptor.key, descriptor }
   })
-  itemsMemo = { previous, descriptors, out }
+  descriptorsByItems.set(out, descriptors)
   return out
 }

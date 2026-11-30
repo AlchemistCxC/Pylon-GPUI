@@ -77,8 +77,10 @@ export function wireBrowserSheetEffects(deps: BrowserSheetEffectsDeps): void {
             width: Math.max(1, Math.round(rect?.width ?? 1)),
             height: Math.max(1, Math.round(rect?.height ?? 1)),
           }) as BrowserSnapshot
-          deps.setPreviewRevision(revision => revision + 1)
-          commit(started)
+          if (!disposed) {
+            deps.setPreviewRevision(revision => revision + 1)
+            deps.applySnapshot(started)
+          }
         } catch {
           // 真实错误会由用户点击“新建标签”时再次显示；这里不让一次
           // 启动竞态阻塞整个 Sheet 的其它 chrome。
@@ -172,14 +174,9 @@ export function wireBrowserSheetEffects(deps: BrowserSheetEffectsDeps): void {
     if ((tool === 'downloads' || tool === 'console') && phase === 'ready') void deps.inspectPage()
   }))
 
-  onMount(() => {
-    onCleanup(() => {
-      // Sheet 可能在 WebView 仍处于 starting/error（但已创建子视图）时卸载；
-      // 只在 ready 清理会留下后台 WebView。browser_close 对 idle 也是幂等的，
-      // 因而这里覆盖所有非 idle 状态。
-      if (browserRuntimeAvailable && untrack(deps.snapshot).phase !== 'idle') {
-        void appClients.browser.close().catch(() => {})
-      }
-    })
+  onCleanup(() => {
+    // The last published snapshot can still be idle while native start is creating its child.
+    // The client orders this idempotent close before a new Sheet probes or starts the manager.
+    if (browserRuntimeAvailable) void appClients.browser.close().catch(() => {})
   })
 }

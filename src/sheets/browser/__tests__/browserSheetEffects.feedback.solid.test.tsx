@@ -25,8 +25,8 @@ const readySnapshot = (): BrowserSnapshot => ({
   zoomPercent: 90, activeTabId: 1, tabs: [{ id: 1 }], visible: true,
 })
 
-function mountEffects(options: { isActive: boolean | undefined } = { isActive: true }) {
-  let nativeSnapshot = readySnapshot()
+function mountEffects(options: { isActive: boolean | undefined; phase?: BrowserSnapshot['phase'] } = { isActive: true }) {
+  let nativeSnapshot = { ...readySnapshot(), phase: options.phase ?? 'ready' }
   const consumers = new Map<string, (payload: unknown) => void>()
   vi.spyOn(browserEventFeed, 'subscribe').mockImplementation((event, consumer) => {
     consumers.set(event, consumer as (payload: unknown) => void)
@@ -86,6 +86,20 @@ afterEach(() => {
 })
 
 describe('Browser lifecycle effects do not feed status events back into commands', () => {
+  it('closes a Sheet unmounted before native start publishes a ready snapshot', async () => {
+    let finishStart!: (snapshot: BrowserSnapshot) => void
+    vi.mocked(appClients.browser.start).mockImplementationOnce(() => new Promise(resolve => { finishStart = resolve }))
+    const view = mountEffects({ isActive: true, phase: 'idle' })
+    await settleEvents()
+    expect(appClients.browser.start).toHaveBeenCalledTimes(1)
+    expect(view.snapshot().phase).toBe('idle')
+    cleanup()
+    expect(appClients.browser.close).toHaveBeenCalledTimes(1)
+    finishStart(readySnapshot())
+    await settleEvents()
+    expect(view.snapshot().phase).toBe('idle')
+  })
+
   it('a native visibility status acknowledgement does not issue another visibility command', async () => {
     const view = mountEffects()
     await settleEvents()
