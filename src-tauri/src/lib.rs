@@ -207,8 +207,7 @@ macro_rules! declare_app_state {
 declare_app_state! {
     shared {
         runtimes: Arc<AgentRuntimeManager>,
-        agents: Arc<Mutex<HashMap<String, AgentDef>>>,
-        active_agent: Arc<Mutex<String>>,
+        config: Arc<lifecycle::config_cmds::AgentConfigDomain>,
         /// #707-A：宠物域——状态槽与落盘写序锁单一所有者（原 pet + pet_write_lock
         /// 两处平铺收敛）。
         pet: crate::pet::PetDomain,
@@ -256,11 +255,6 @@ declare_app_state! {
         /// C7：switch/reconnect 串行锁——并发 switch 不交叉杀进程（一个 switch
         /// 未完成前另一个 switch 不得 kill 同一批旧进程）。
         switch_lock: tokio::sync::Mutex<()>,
-        /// Phase 3：配置写序锁（tokio Mutex）——update_agents_config 读当前→生成候选→
-        /// 校验→写盘→内存提交全程持锁，两个写请求不基于同一旧版本互相覆盖。
-        /// #707-A 留守说明：其守护面（agents/active_agent/verified fingerprints）
-        /// 读面横跨全仓，域化收益/风险比不划算，保留顶层（#707 评论已说明）。
-        config_write_lock: tokio::sync::Mutex<()>,
         /// Phase 4：浏览器会话管理（WebView 方案 §6.0；setup() 注入主窗口）。
         browser: Arc<browser::BrowserManager>,
         /// #371：文档 Sheet 管理（离线文档站子 WebView；setup() 注入主窗口）。
@@ -291,10 +285,6 @@ declare_app_state! {
         plugin_processes: Arc<crate::plugin_process::PluginProcessSupervisor>,
         /// Stage 10: current-user local IPC bridge into the live Web Kernel.
         pylon_cli: Arc<crate::pylon_cli::PylonCliBridge>,
-        /// #422：连接测试凭证登记（B1 保存门禁后端化）——test_agent_candidate
-        /// 成功握手记录 (agent_id, launch 指纹)；update_agents_config 保存
-        /// launch 指纹变更的候选前查表（无凭证 fail-closed 拒绝）。
-        verified_agent_fingerprints: Arc<lifecycle::verification::VerificationVouchers>,
     }
 }
 
@@ -367,7 +357,7 @@ impl AppStateHandles {
     /// `into_inner` 就地恢复 + warn；此前 `.ok()?` 把中毒静默折叠成 None，
     /// 令 `require_runtime` 误报 `no_active_agent`。
     fn active_runtime(&self) -> Option<Arc<AgentRuntime>> {
-        let id = match self.active_agent.lock() {
+        let id = match self.config.active_agent.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => {
                 tracing::warn!("active_agent lock poisoned; recovering in place (#331 例外二)");
@@ -444,6 +434,7 @@ impl AppStateHandles {
         let active_agent_id = match agent_id {
             Some(agent_id) => agent_id.to_string(),
             None => self
+                .config
                 .active_agent
                 .lock()
                 .ok()
@@ -451,6 +442,7 @@ impl AppStateHandles {
                 .unwrap_or_default(),
         };
         let agent = self
+            .config
             .agents
             .lock()
             .ok()
@@ -653,7 +645,7 @@ impl AppStateHandles {
                 .store(new_generation, Ordering::Release);
             self.set_agent_runtime_status(runtime, AgentLifecycleStatus::Connected, None);
             if let Some(agent_id) = agent_id {
-                if let Ok(mut active) = self.active_agent.lock() {
+                if let Ok(mut active) = self.config.active_agent.lock() {
                     *active = agent_id;
                 }
             }
@@ -907,8 +899,10 @@ pub(crate) fn build_app_state(parts: AppStateParts) -> AppState {
     } = parts;
     AppState {
         runtimes,
-        agents: Arc::new(Mutex::new(agents)),
-        active_agent: Arc::new(Mutex::new(active_agent)),
+        config: Arc::new(lifecycle::config_cmds::AgentConfigDomain::new(
+            agents,
+            active_agent,
+        )),
         pet: crate::pet::PetDomain::new(),
         runtime_logs,
         // #707-A：MCP 域初始空——启动恢复路径（setup load_mcp_persisted 经
@@ -921,7 +915,6 @@ pub(crate) fn build_app_state(parts: AppStateParts) -> AppState {
         approval: crate::permission::ApprovalModeDomain::new(),
         browser_agent: Arc::new(crate::browser::agent::hub::BrowserAgentHub::new()),
         switch_lock: tokio::sync::Mutex::new(()),
-        config_write_lock: tokio::sync::Mutex::new(()),
         browser: Arc::new(browser::BrowserManager::new()),
         docs_sheet: Arc::new(docs_sheet::DocsSheetManager::new()),
         frontend_log_throttle: Mutex::new(runtime_log::FrontendLogThrottle::default()),
@@ -947,7 +940,6 @@ pub(crate) fn build_app_state(parts: AppStateParts) -> AppState {
         protocol_adapters: Arc::new(
             crate::protocol_adapter::ProtocolAdapterRegistry::with_builtin_adapters(),
         ),
-        verified_agent_fingerprints: Arc::new(lifecycle::verification::VerificationVouchers::new()),
     }
 }
 
@@ -1342,7 +1334,7 @@ fn setup_spawn_default_agent_connect(app: &tauri::App, default_runtime_connectin
     // #681：setup 阶段只决定「是否要起后台连接」（用 active id 查注册表存在性）；
     // AgentDef 与 runtime 一律在任务内、双锁之下按同一 id 重取，不再把 setup
     // 时刻的 AgentDef 与执行时刻的 runtime 拼在一起。
-    let active_id = match inner.active_agent.lock() {
+    let active_id = match inner.config.active_agent.lock() {
         Ok(id) => id.clone(),
         Err(poison) => {
             tracing::warn!("active_agent lock poisoned during startup; recovering");
@@ -1350,6 +1342,7 @@ fn setup_spawn_default_agent_connect(app: &tauri::App, default_runtime_connectin
         }
     };
     let has_agent = inner
+        .config
         .agents
         .lock()
         .map(|agents| agents.contains_key(&active_id))
@@ -1371,6 +1364,7 @@ fn setup_spawn_default_agent_connect(app: &tauri::App, default_runtime_connectin
         // reconnect/restart 同形），避免 B 的 runtime 跑 A 的命令。
         let active_id_now = state
             .inner()
+            .config
             .active_agent
             .lock()
             .map(|id| id.clone())
@@ -1383,6 +1377,7 @@ fn setup_spawn_default_agent_connect(app: &tauri::App, default_runtime_connectin
         }
         let agent = state
             .inner()
+            .config
             .agents
             .lock()
             .map(|agents| agents.get(&active_id_now).cloned())
@@ -1452,7 +1447,7 @@ fn setup_install_gateway_ingest_handler(app: &tauri::App) {
                 };
                 let active_agent = state
                     .inner()
-                    .active_agent
+                    .config.active_agent
                     .lock()
                     .map(|v| v.clone())
                     .unwrap_or_default();
@@ -1485,7 +1480,7 @@ fn setup_install_gateway_ingest_handler(app: &tauri::App) {
                 }
                 // #706：绑定目标必须存在于 agents 注册表（判定见
                 // `ingest_agent_registered`）——未知 id 拒绝路由。
-                if !ingest_agent_registered(&state.inner().agents, &agent_id) {
+                if !ingest_agent_registered(&state.inner().config.agents, &agent_id) {
                     tracing::error!(
                         agent_id = %agent_id,
                         source = %resolved.source,
@@ -1508,7 +1503,7 @@ fn setup_install_gateway_ingest_handler(app: &tauri::App) {
                 // 绑定 agent 的 cwd（而非 active agent）；无绑定 agent 定义时回退 None。
                 let agent_cwd = state
                     .inner()
-                    .agents
+                    .config.agents
                     .lock()
                     .ok()
                     .and_then(|agents| agents.get(&agent_id).cloned())
@@ -1999,7 +1994,7 @@ mod review_706_tests {
             .insert("ghost-agent".to_string(), AgentRuntime::new_disconnected());
         // 制造中毒：持锁 panic（测试 profile 为 unwind，catch_unwind 拦截）。
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let guard = state.active_agent.lock().unwrap();
+            let guard = state.config.active_agent.lock().unwrap();
             assert_eq!(&*guard, "ghost-agent");
             panic!("poison active_agent for test");
         }));

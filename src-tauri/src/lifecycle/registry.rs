@@ -10,6 +10,7 @@ use crate::{AppState, AppStateHandles};
 /// registry 是否包含指定 agent（switch 前置存在性检查用，不克隆）。
 pub(crate) fn agent_exists_in_registry(state: &AppState, agent_id: &str) -> bool {
     state
+        .config
         .agents
         .lock()
         .map(|agents| agents.contains_key(agent_id))
@@ -22,6 +23,7 @@ pub(crate) fn agent_from_registry(
     agent_id: &str,
 ) -> Result<AgentDef, PylonError> {
     state
+        .config
         .agents
         .lock()
         .map_err(|error| error.to_string())?
@@ -35,6 +37,7 @@ pub(crate) async fn list_agents(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<serde_json::Value>, PylonError> {
     let active_id = state
+        .config
         .active_agent
         .lock()
         .map_err(|e| e.to_string())?
@@ -44,6 +47,7 @@ pub(crate) async fn list_agents(
         .and_then(|runtime| runtime.agent_runtime.lock().ok().map(|state| state.status))
         .unwrap_or(AgentLifecycleStatus::Disconnected);
     Ok(state
+        .config
         .agents
         .lock()
         .map_err(|e| e.to_string())?

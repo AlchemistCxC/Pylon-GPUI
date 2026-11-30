@@ -402,6 +402,10 @@ export function createSessionClient(transport: ClientTransport) {
     // RPC；不可用时稳定报 session_fork_unavailable，不伪造 child identity。
     forkSession: (payload: ForkSessionPayload): Promise<unknown> =>
       transport.invoke('session_fork', payload),
+    predictInputOnFork: (payload: { agentId: string; source: string; requestId: string; instruction: string; timeoutMs: number }): Promise<string | null> =>
+      transport.invoke('predict_input_on_fork', payload).then(value => typeof value === 'string' ? value : null),
+    cancelInputPrediction: (payload: { agentId: string; requestId: string }): Promise<void> =>
+      transport.invoke('cancel_input_prediction', payload).then(() => undefined),
     loadPersistedSession: (payload: LoadPersistedSessionPayload): Promise<PersistedSessionLoadResult> =>
       transport.invoke('load_persisted_session', payload).then(normalizePersistedSessionLoadResult),
     listPersistedSessions: (): Promise<PersistedSessionSummary[]> =>

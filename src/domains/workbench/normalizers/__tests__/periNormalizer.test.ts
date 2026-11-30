@@ -1,3 +1,4 @@
+import { projectWorkbench } from '../../workbenchProjector.ts'
 import { describe, expect, it } from 'vitest'
 import { normalizePeriEvent } from '../periNormalizer.ts'
 import type { NormalizeContext } from '../agentEventNormalizer.ts'
@@ -185,6 +186,24 @@ describe('Peri extension channel mapping (#315)', () => {
     const event = result.events[0]?.event
     expect(event).toMatchObject({ type: 'assist.prediction', actions: [{ kind: 'set_title', title: '与 Riccati 打招呼' }] })
     expect(event && 'placeholder' in event).toBe(false)
+  })
+
+  it('projects action-only suggestions and titles and honors an explicit withdrawal', () => {
+    const first = normalizePeriEvent(extensionInput({
+      sessionUpdate: 'peri/prediction_ready',
+      actions: [{ kind: 'placeholder', text: '续写' }, { kind: 'set_title', title: ' 新标题 ' },
+        { kind: 'future' }, { kind: 'set_title', title: 7 }],
+    }), base)
+    const document = projectWorkbench(first.events).document
+    expect(document.assist.prediction?.placeholder).toBe('续写')
+    expect(document.session.title).toBe('新标题')
+    expect(first.diagnostics.map(item => item.path)).toEqual([['actions', 2], ['actions', 3]])
+    const clear = normalizePeriEvent(extensionInput({
+      sessionUpdate: 'peri/prediction_ready', text: '', actions: [{ kind: 'placeholder', text: '旧建议' }],
+    }), { ...base, sequence: 2 })
+    const withdrawn = projectWorkbench(clear.events, { initialDocument: document }).document
+    expect(withdrawn.assist.prediction?.placeholder).toBeUndefined()
+    expect(withdrawn.session.title).toBe('新标题')
   })
 
   // #405：回合簿记类已知变体（实测 goal_snapshot 全字段 null）此前走 unknown 兜底，渲成一张

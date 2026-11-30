@@ -46,9 +46,8 @@ export default function InputPredictionSettingsPanel() {
   }
   const configured = createMemo(() => Boolean(settings().enabled && settings().baseUrl && settings().apiKey && settings().model))
   return <div class="input-prediction-settings settings-surface">
-    <div class="agent-settings-heading"><div><h3>输入预测服务</h3><p>独立于 ACP Agent 的 OpenAI 兼容 Chat Completions 服务。配置后，输入栏会按低频策略请求下一句预测。</p></div></div>
+    <div class="agent-settings-heading"><div><h3>输入预测服务</h3><p>空草稿中的灰字可按 Tab 接受。自动模式优先采用 Agent 推送的建议，也可在当前会话的临时 Fork 中预测下一句。</p></div></div>
     <div class="set-hint">密钥仅用于请求该服务，保存在本机设置中；不开启或配置不完整时不会发起网络请求。</div>
-    <div class="set-hint">Agent 自带预测（如 Peri）优先于本服务：它在场时不会发起这里的网络请求，预测直接显示在输入框（Tab 接受、退格或改输入即拒绝）。</div>
     <section class="set-group"><h4 class="m-0 mb-4 text-[15px] font-semibold">连接</h4><div class="grid gap-4 grid-cols-[repeat(auto-fit,minmax(min(100%,240px),1fr))]">
       <Field label="预测来源"><select class="set-select" value={settings().mode} onChange={event => update('mode', event.currentTarget.value as InputPredictionSettings['mode'])}><option value="auto">自动（优先 Agent 原生，其次 ACP Fork）</option><option value="fork">仅 ACP Fork（不请求独立模型）</option><option value="standalone">仅独立模型（忽略 Agent 原生）</option><option value="off">关闭预测</option></select></Field>
       <Field label="启用独立服务"><input type="checkbox" checked={settings().enabled} onChange={event => update('enabled', event.currentTarget.checked)} /></Field>

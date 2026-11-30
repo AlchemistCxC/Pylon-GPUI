@@ -84,6 +84,10 @@ pub(crate) fn webview_user_data_dir(dirs: &DataDirs) -> PathBuf {
     dirs.data_root.join("webview-cache")
 }
 
+pub(crate) fn clipboard_attachment_dir(dirs: &DataDirs) -> PathBuf {
+    dirs.data_root.join("cache").join("pylon-attachments")
+}
+
 pub(crate) fn message_db_path(dirs: &DataDirs) -> PathBuf {
     dirs.data_root.join("pylon-data-v1.sqlite3")
 }

@@ -317,6 +317,7 @@ fn platform_may_route_to(state: &AppState, agent_id: &str) -> bool {
     }
     // 锁中毒保守视为「就是 active」——宁可不回收，也不误杀平台连接。
     let is_active = state
+        .config
         .active_agent
         .lock()
         .map(|active| active.as_str() == agent_id)

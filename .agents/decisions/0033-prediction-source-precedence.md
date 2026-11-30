@@ -55,3 +55,7 @@
 - 身份判据：`src/renderers/solid-workbench/workbenchContracts.ts`（`sessionSource`）、`src/sheets/agent-workbench/AgentRendererSuiteWorkbench.tsx`
 - 测试：`src/renderers/solid-workbench/input/__tests__/InputBar.solid.test.tsx`（原生预测 6 例）、`src/domains/workbench/session/__tests__/assistPrediction.test.ts`、`src/domains/workbench/__tests__/sessionSurfaceProjection.test.ts`、`src/renderers/solid-workbench/__tests__/mountSolidWorkbench.solid.test.tsx`（预测卡 3 段）
 - 噪声卡收口：#405 的 periNormalizer 静默集合 + 未知卡标题（`src/domains/workbench/normalizers/periNormalizer.ts`、`src/domains/workbench/workbenchProjector.ts`）
+
+## 2026-11-30 复议（#394）
+
+维护者要求本轮启用 fork 预测并核验额外请求。内置工作台在 auto/fork 模式下优先显示 Agent 已推送的有效预测。在活动会话有历史、缺少原生预测、调度器准许且协商支持 fork 时，对该会话发一个 session/fork，向返回的 child 发一个 session/prompt。指令来自预测设置，模型端可能计费。前台会话继续接收自己的消息。原生动作中的 placeholder 用来补全文字，set_title 走已有会话标题更新路径，显式空文字撤回建议。standalone 走独立服务，off 停止模型预测。

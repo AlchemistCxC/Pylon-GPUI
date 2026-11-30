@@ -202,7 +202,7 @@ sequenceDiagram
 
 #393（会话标题做成通用 ACP 能力）：标题走**官方**两条通路，不新增私有协议——`session/update` 的 `SessionInfoUpdate.title/updatedAt`（`MaybeUndefined`：字段缺席 = 不修改 / `null` = 清空 / 字符串 = 设置）与 `session/list` 的 `SessionInfo.title`（官方 `ListSessionsResponse` 是**包装对象** `{sessions:[…]}`，条目键为 `sessionId`，分页游标 `nextCursor`）。Peri 与 Hermes 均已发出这两条（Hermes 经 turn prologue 的自动起标题回调推通知），此前 Pylon 全链路丢弃：内核 `event_repo::normalize` 只提 `model`；前端 `acpNormalizer` 只拆 mode/status/model。现在内核在 `session_info_update` 包内把 `title`/`updatedAt` 一并落 `typed_payload`（**三态保真**：键存在才落，清空原样落 `null`，不压成「无值」——压平会让「不改」与「清空」互相冒充）；workbench 新语义事件 `session.title-updated`（`title: string | null`，「缺席 = 不修改」由**事件不存在**表达）经 `wireSemanticCorrespondence` 单源表登记，投影到 `WorkbenchSessionSurface.title`，清空时**删键**而不是留旧值。重放/重启不需要额外通路：canonical 行带 `rawPayload`，`canonicalRowToWorkbench` 用原始 update 再走同一套 normalizer。本地身份域口径分离（ADR-0030）：`Session.autoName` 存 Agent 给的标题（每帧覆盖写，Agent 清空回落 `''`），用户改名只置 `renamedByUser` 不动存储，显示由 `resolveSessionDisplayName` 收口为「用户改名 > Agent 标题 > 本地生成名」；存档恢复（`resumePersistedSessionTransaction`）把 `session/list` 的 `title` 落 `autoName`。`persistedSessions` 的 normalize 兼容两代形状（官方包装 + `sessionId` / 旧裸数组 + `id`）——此前只认后者，存档会话列表恒空（#396）。已知遗留：Hermes 的 `nextCursor` 分页未消费（Peri 一次给全量）。
 
-#394/#395/#405（预测接线与噪声卡收口，ADR-0033 修订 1）：Agent 推送的预测（Peri `peri/prediction_ready` → `assist.prediction`）接进既有输入预测系统，仅在输入框显示灰字；2026-10-05 用户裁决取消聊天区预测卡及卡片接受/忽略按钮。文档保存一次性实例 `eventId`，消费标记位于 per-session `sessionUi`（`assist-prediction-consumed`）；Tab / 右箭头接受并填草稿，空草稿 Enter 接受并发送，Esc / 空草稿退格 / 输入分歧拒绝；新实例可重新呈现，草稿为预测前缀时续显剩余。空文本帧不算预测，原生预测在场时不调度本地 provider；`auto` / `fork` 原生优先，`standalone` 强制本地，`off` 关闭。文档身份仍按 `sessionSource` 匹配 provider source（#395），不与身份域 `Session.id` 混比。排队命令与文件建议独立保留；排队命令沿用既有 assist.prediction slot，但仅投递排队事实，不包含预测文本或按钮。Peri 已知簿记变体 `goal_snapshot` / `turn_committed` / `state_snapshot` 沿用 #405 的零展示事件策略，raw 仍在 journal；真未知变体的标题使用变体名，原始载荷保留在事件详情。
+#394/#395/#405（预测接线与噪声卡收口，ADR-0033 修订 1）：Agent 推送的预测（Peri `peri/prediction_ready` → `assist.prediction`）接进既有输入预测系统，仅在输入框显示灰字；2026-10-05 用户裁决取消聊天区预测卡及卡片接受/忽略按钮。文档保存一次性实例 `eventId`，消费标记位于 per-session `sessionUi`（`assist-prediction-consumed`）；Tab / 右箭头接受并填草稿，空草稿 Enter 接受并发送，Esc / 空草稿退格 / 输入分歧拒绝；新实例可重新呈现，草稿为预测前缀时续显剩余。Peri 预测动作支持 placeholder（仅在顶层 text 缺席时取动作文本）及 set_title（复用会话标题投影与 autoName）。显式空文本撤回灰字，未知或格式错误的动作留下带下标的归一诊断。原生预测在场时不调度本地 provider；`auto` / `fork` 原生优先，`standalone` 强制本地，`off` 关闭。文档身份仍按 `sessionSource` 匹配 provider source（#395），不与身份域 `Session.id` 混比。排队命令与文件建议独立保留；排队命令沿用既有 assist.prediction slot，但仅投递排队事实，不包含预测文本或按钮。Peri 已知簿记变体 `goal_snapshot` / `turn_committed` / `state_snapshot` 沿用 #405 的零展示事件策略，raw 仍在 journal；真未知变体的标题使用变体名，原始载荷保留在事件详情。
 
 #316（ACP v1 协议面补强）：宿主 fs/terminal 能力"实现与广告同源"通电——`acp.host_tools`（fs 门，默认 host）与 `acp.host_terminal`（terminal 门，默认 agent）双门控进 `AcpProtocolConfig`（YAML 声明优先、env `PYLON_ACP_HOST_TOOLS` 兼容回退、两门入 runtime_fingerprint），`build_initialize_plan` 消费与 dispatcher 门禁**同一份** `HostToolsPolicy::resolve` 结论注入/裁剪官方形状声明（`fs:{readTextFile,writeTextFile}`/`terminal:true`/`elicitation:{form:{}}`；显式 initialize_caps 不追加不裁剪）；strict fs 沙箱根取自会话工作区（SessionInfo.cwd），不信任 agent 自报参数。stopReason 走官方 `StopReason` typed 判定（max_tokens 转合法终态、未知值 warn 降级 end_turn）、initialize 回显 protocolVersion 校验（缺字段 lenient、不一致 fail-closed `protocol_version_mismatch`）、session/update 变体分类单一入口 `classify_session_update`（schema typed-first + Peri/Hermes 宽容别名 fallback），turn_ledger 增 saw_thinking 位（thinking-only 回合不算 agent-empty）。elicitation 标准 form 模式：能力广告 + GUI 表单卡（受限原语子集，object/array/url 降级拒绝）+ `elicitation/complete` 通知收敛（typed `CompleteElicitationNotification`，elicitationId 匹配 pending 私有交互）；permission watcher 死亡分支补 private_interactions 残留清理。#356 起 request-scoped elicitation 放行（广告⇔执行一致）：官方 `CreateElicitationRequest` 无 `sessionId` 字段，scope 可为 `ElicitationRequestScope{requestId}`（auth/config 阶段的会话外 elicitation 合法）——dispatcher 对空 `sessionId` 且 bridge 为 elicitation 的请求走 typed `CreateElicitationRequest` 解析投影（Request scope 允许空串 session_id 入队；Session scope 取回投影 id；显式空 sessionId、未知 scope 变体、官方形状解析失败一律 -32602 fail-closed），非 elicitation 桥 + 空 sessionId 维持 -32601；前端三道门同步放行——envelope 的 sessionId 区分「字段缺失」与「显式空串」，`normalizePermissionRequest`/`requireIdentity` 对 request-scoped elicitation 以 requestId+agentId 收口身份（放宽仅限 elicitation，permission 请求缺 sessionId 仍拒）。私有交互补与 `pending_permissions` 对等的 300s 超时 drain + **向 agent 回包**（默认动作取各桥非承诺值：elicitation→`cancel`、grok/pi 问题桥→既有 declined 映射（`skip_interview`/`cancelled:true`）、exit_plan→`keep_planning`；裁决集中于 `private_interaction_timeout_response`），并广播 `interaction.resolved{kind, reason:"timed_out"}`（与断线 drain 同构）；`interaction_list` 私有条目 deadlineMs 由 0 改为真实 deadline。TerminalRegistry 增 release_session/clear（close_session 与 stop_agent_runtime 挂钩，终端进程不再跨代泄漏）。协议解析面收编官方 SDK 类型：StopReason/SessionUpdate/ContentBlock/CancelNotification/各 fs·terminal Response/CLIENT_METHOD_NAMES/ErrorCode。#354 起宿主 fs/terminal 负路径回官方语义码：fs 缺失（含新写目标的中间目录缺失）→ `resource_not_found`（-32002，`data:{uri}`），且沙箱判定先于存在性判定（roots 外恒拒绝，不泄漏沙箱外路径存在性）；沙箱拒绝保持 -32602 但 message 加 `sandbox:` 稳定前缀；未知 host 工具子方法 → -32601。agent 侧 -32000 `authRequired` 被结构化消费（`rpc_failure_details` 按码一票判定、先于文本启发式），initialize 阶段映射为稳定码 `agent_auth_required`（前端码表已登记），不再落入文本启发式的泛化分类。
 
@@ -265,6 +265,8 @@ Workbench 的底部跟随由 `followBottom` sticky seam 控制。`PlainMessageLi
 Host Port 的 `WorkbenchRuntime` Adapter 同时订阅 `document` 与 `generation` reader，并在微任务边界合并通知。该 seam 兼容 document/generation 分离的第三方 Suite，避免 generation-only 更新漏掉，同时不把两者重新聚合成单一事实状态。
 
 Agentsheet 空态使用输入优先的双层 Composer seam：context row 承载 workspace，输入区承载首条请求，选项 toolbar 承载模型/权限/思考强度；创建中、失败和乐观投影保持同一 DOM 结构。WorkspaceTitlebar 的应用控制与原生窗口控制分组，但共享统一 icon box、命中区和 focus contract，Presentation Profile 只提供外观差异。
+
+输入区支持文件对话框、拖放和粘贴图片。原生主窗口将粘贴的 PNG、JPEG、GIF 或 WebP 按实际字节类型写入便携缓存 `data/cache/pylon-attachments/`，单张上限 10 MiB。同一草稿中的图片按粘贴顺序加入附件列表，图片写入完成后可随文本发送或入队。ACP 出站仍逐文件执行当前 Agent 配置的附件校验。普通文本使用输入框原生粘贴，浏览器演示跳过图片缓存。
 
 ### 8.4 当前本地存储
 
@@ -464,6 +466,8 @@ Agent Sheet 的工作资源栏包含文件、成果、网页和搜索视图，�
 
 Browser Sheet 的原生可见性只响应活动态、模态覆盖层和运行阶段变化；区域同步响应活动态、阶段、侧栏折叠及真实尺寸变化。状态事件仍完整更新界面，但同阶段的新快照不会重发可见性命令、重新建立尺寸观察器或自动刷新工具快照，避免命令广播状态后再次触发自身。
 
+关闭 Browser Sheet 会释放其原生子 WebView，即使首个标签仍在创建。窗口内的浏览器客户端按请求顺序执行启动和关闭，重新打开的工作表等前一次关闭完成后再读取原生状态。切换去其他 Sheet 仍保留浏览器标签和页面状态。
+
 现代聊天采用单个编辑器工作面与就近的发送/停止动作；终端模式保留紧凑等宽排版、命令行输入及自定义中控颜色。两种模式共享资源栏、键盘选择器、复制反馈和富内容。快照桥显式保留 semanticParts/contentBlocks，文档 Markdown 与普通文本按 MIME 区分呈现。
 
 文件、文档、外部资源和成果在现代聊天中采用轻边框内容面，在经典终端中采用紧凑的分隔行。两种模式均可关闭输入区的失败提示，关闭时保留草稿。会话诊断卡按事件 ID 记录运行期间的隐藏状态，渲染器重挂或刷新同一会话时保持隐藏，新错误仍会显示。隐藏只影响对话中的卡片，诊断数据仍由会话文档提供。
@@ -563,3 +567,9 @@ cargo test --manifest-path src-tauri/Cargo.toml --workspace --tests --features t
 - 新增 Kernel interface：在目录地图、ownership 和最短阅读路径中同时登记。
 - 不在本文复制具体实现代码；symbol 和路径用于导航，行为由测试保证。
 - 文档核验日期应在结构变化时更新，普通业务改动无需机械刷新日期。
+
+### 配置写入与输入预测的宿主边界
+
+Agent 配置保存在共享的 `AgentConfigDomain`。更新和初始化命令在域内持有写序锁，沿用配置文件租约、修订校验与原子写盘。持有生命周期句柄的调用者与主状态访问同一配置域。
+
+内置工作台的 auto/fork 预测在活动会话可用时使用当前 Agent 的协商能力。收到有效原生建议时，工作台优先消费已有建议。需要 fork 时，宿主向父会话请求子会话，在子会话中提交一次额外模型请求，模型服务可能计费。子会话不进入本地会话列表。运行中的预测支持取消，回复只采集文本，最多 8 KiB。standalone 使用配置的独立服务，off 停止模型预测。

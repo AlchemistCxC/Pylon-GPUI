@@ -284,6 +284,7 @@ pub(crate) async fn switch_agent<R: tauri::Runtime>(
     // 目标 runtime 懒启动（首次切换创建 disconnected runtime）
     let runtime = inner.runtimes.get_or_create(&name);
     let previous_active = inner
+        .config
         .active_agent
         .lock()
         .map_err(|error| error.to_string())?
@@ -310,7 +311,7 @@ pub(crate) async fn switch_agent<R: tauri::Runtime>(
         if target_status == AgentLifecycleStatus::Connected {
             // 非 active 目标已连接：只更新 active_agent + 清理旧进程，
             // 跳过 connect_and_replace（不重复连接、不换客户端）。
-            if let Ok(mut active) = inner.active_agent.lock() {
+            if let Ok(mut active) = inner.config.active_agent.lock() {
                 *active = name;
             }
             stop_agent_runtime(&previous_active, inner).await;
@@ -353,6 +354,7 @@ pub(crate) async fn reconnect_agent(
     // R9：LifecycleOp 统一序列"取锁"步（switch_lock → agent_lifecycle，见模块文档）。
     let _switch_guard = HeldAcrossAwait::new(inner.switch_lock.lock().await);
     let active_id = inner
+        .config
         .active_agent
         .lock()
         .map_err(|error| error.to_string())?
@@ -383,6 +385,7 @@ pub(crate) async fn restart_agent_runtime<R: tauri::Runtime>(
     let inner = state.inner();
     let _switch_guard = HeldAcrossAwait::new(inner.switch_lock.lock().await);
     let active_id = inner
+        .config
         .active_agent
         .lock()
         .map_err(|error| error.to_string())?
@@ -1077,7 +1080,7 @@ mod tests {
         .expect("非 active 已连接目标 switch 必须成功");
         let state = app.state::<AppState>().inner();
         assert_eq!(
-            &*state.active_agent.lock().unwrap(),
+            &*state.config.active_agent.lock().unwrap(),
             "b",
             "active_agent 必须切到 b"
         );
@@ -1344,7 +1347,7 @@ mod tests {
         assert!(result.is_err(), "写盘失败必须返回错误");
 
         let state = app.state::<AppState>().inner();
-        let agents = state.agents.lock().unwrap();
+        let agents = state.config.agents.lock().unwrap();
         assert_eq!(
             agents.get("keep").map(|agent| agent.name.as_str()),
             Some("keep"),
@@ -1452,7 +1455,13 @@ mod tests {
         );
         // fail-closed：写盘前拦截，磁盘与内存 registry 均不变。
         assert_eq!(std::fs::read_to_string(&path).unwrap(), yaml);
-        let agents = app.state::<AppState>().inner().agents.lock().unwrap();
+        let agents = app
+            .state::<AppState>()
+            .inner()
+            .config
+            .agents
+            .lock()
+            .unwrap();
         assert_eq!(
             agents.get("keep").map(|def| def.exe.as_str()),
             Some("keep-agent")
@@ -1471,6 +1480,7 @@ mod tests {
         let next = voucher_test_def("keep", "renamed-agent", &[]);
         app.state::<AppState>()
             .inner()
+            .config
             .verified_agent_fingerprints
             .record("keep", &next.runtime_fingerprint());
         let result = voucher_gate_update(
@@ -1486,7 +1496,13 @@ mod tests {
         assert_eq!(result["applied"], true);
         let disk = std::fs::read_to_string(&path).unwrap();
         assert!(disk.contains("renamed-agent"), "磁盘必须写入新 exe：{disk}");
-        let agents = app.state::<AppState>().inner().agents.lock().unwrap();
+        let agents = app
+            .state::<AppState>()
+            .inner()
+            .config
+            .agents
+            .lock()
+            .unwrap();
         assert_eq!(
             agents.get("keep").map(|def| def.exe.as_str()),
             Some("renamed-agent"),
@@ -1507,6 +1523,7 @@ mod tests {
         let verified = voucher_test_def("keep", "renamed-agent", &[]);
         app.state::<AppState>()
             .inner()
+            .config
             .verified_agent_fingerprints
             .record("keep", &verified.runtime_fingerprint());
         let error = voucher_gate_update(
@@ -1574,7 +1591,13 @@ mod tests {
         )
         .await
         .expect("agent_create 无凭证照常（既有行为）");
-        let agents = app.state::<AppState>().inner().agents.lock().unwrap();
+        let agents = app
+            .state::<AppState>()
+            .inner()
+            .config
+            .agents
+            .lock()
+            .unwrap();
         assert!(agents.contains_key("fresh"));
     }
 

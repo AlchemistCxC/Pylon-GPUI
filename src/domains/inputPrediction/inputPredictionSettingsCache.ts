@@ -12,6 +12,12 @@
 import { loadInputPredictionSettings, type InputPredictionSettings } from './inputPredictionSettings.ts'
 
 let cached: InputPredictionSettings | null = null
+const listeners = new Set<() => void>()
+
+export function subscribeInputPredictionSettings(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
 
 /** 同步读当前设置：缓存命中 → 返回；未 hydrate → localStorage 直读兜底（等价旧行为）。 */
 export function cachedInputPredictionSettings(): InputPredictionSettings {
@@ -21,4 +27,5 @@ export function cachedInputPredictionSettings(): InputPredictionSettings {
 /** 缓存写入（repository 的 hydrate/保存路径调用）；null 重置为未 hydrate 态（测试用）。 */
 export function updateCachedInputPredictionSettings(settings: InputPredictionSettings | null): void {
   cached = settings && typeof settings === 'object' ? settings : null
+  for (const listener of listeners) listener()
 }

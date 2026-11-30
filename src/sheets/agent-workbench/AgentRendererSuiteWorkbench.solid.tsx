@@ -33,6 +33,7 @@ import { resolveRendererSuiteFallback } from '../../host/renderer-suite/renderer
 import { useWorkspaceEntityStore } from '../../domains/workspace/workspaceEntityStore.ts'
 import { publishActiveWorkbenchHostPort } from '../../application/agent-workbench/activeWorkbenchHostPort.ts'
 import { createAgentWorkbenchHostCommands } from '../../application/agent-workbench/agentWorkbenchCommands.ts'
+import { createForkInputPrediction } from '../../application/agent-workbench/forkInputPrediction.ts'
 import { openFileLinkFromEvent, openResourceInFileSheet } from '../file/fileSheetNavigation.ts'
 import { reportRuntimeError, resolveRuntimeErrors } from '../../app/runtimeError.ts'
 import { createZustandSignal } from '../../infrastructure/state/solidStoreBridge.ts'
@@ -367,8 +368,17 @@ export default function AgentRendererSuiteWorkbench(props: AgentRendererSuiteWor
         runtime: sessionRuntime.runtime, appearance: sessionRuntime.appearance, sessionUi: sessionRuntime.sessionUi,
         commands: sessionRuntime.commands, suiteId, sheetId,
         sessionOwnerKey: currentInput().sessionOwnerKey, sessionId: currentInput().sessionId,
+        predictionProvider: suiteId === 'builtin.solid' && IS_TAURI && !isBrowserMockRuntime()
+          ? createForkInputPrediction(appClients.session(), () => {
+            const current = session()
+            const document = sessionRuntime.runtime.getSnapshot().document
+            return current && current.agentId === sheetAgentId() && remoteSessionReady()
+              && !props.isReplay && !bindingHintPayload() && document?.sessionId === current.source
+              && document.messages.length > 0 ? current : null
+          })
+          : undefined,
         capabilities: {
-          prompt: true, cancel: true, attach: false, model: true, mode: true,
+          prompt: true, cancel: true, attach: suiteId === 'builtin.solid', model: true, mode: true,
           sessionCreate: suiteId === 'builtin.solid', compact: false, sessionExport: false, sessionClear: false,
           sessionConfig: true,
           toolAction: false, interactionResponse: true, resourceOpen: true, resourceReveal: true,

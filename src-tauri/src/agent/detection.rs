@@ -359,6 +359,7 @@ pub(crate) async fn detect_agent_runtimes(
     force: Option<bool>,
 ) -> Result<AgentRuntimeDetectionView, PylonError> {
     let configured: ConfiguredRuntimes = state
+        .config
         .agents
         .lock()
         .map_err(|error| PylonError::Protocol(error.to_string()))?

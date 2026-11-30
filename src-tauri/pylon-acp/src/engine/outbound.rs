@@ -23,6 +23,7 @@ use crate::wire_trace::{AcpWireHub, WireDirection};
 /// 出站经有界 `outbound` 队列交给 `cx.spawn` 泵；入站直接产出
 /// [`ClassifiedMessage`]，与 legacy 共用同一条 Kernel inbox 语义。
 pub struct SdkBackend {
+    pub prediction: Arc<crate::PredictionLane>,
     pub outbound: mpsc::Sender<SdkOutbound>,
     /// D12：Pylon 相关 id 的本地计数器（wire id 永不暴露）。
     pub next_id: Arc<AtomicU64>,
@@ -92,6 +93,7 @@ impl ResponderHandle {
 /// 引擎连接配置（仅用于日志/诊断，不参与 canonical 身份）。
 #[derive(Debug, Clone)]
 pub struct SdkEngineConfig {
+    pub prediction: Arc<crate::PredictionLane>,
     /// 连接名（SDK 日志用）。
     pub name: String,
     pub wire: Arc<AcpWireHub>,

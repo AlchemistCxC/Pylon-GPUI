@@ -20,6 +20,8 @@ use crate::time::Timestamp;
 use crate::workspace;
 use crate::{emit_event, emit_event_all, prompt_lock_for, AppState, AppStateHandles};
 
+pub(crate) mod attachments;
+
 // 方案 11：模型层（SessionInfo/DTO/config option 纯函数）搬移至子模块。
 mod model;
 pub(crate) use model::*;
@@ -32,6 +34,8 @@ pub(crate) use create::*;
 // #98：session/fork 通用消费者（能力 gate + 受限 raw envelope + parent/child）。
 mod fork;
 pub(crate) use fork::*;
+mod prediction;
+pub(crate) use prediction::*;
 // 方案 11：prompt 域搬移至子模块。
 mod session_state;
 pub(crate) use session_state::*;
@@ -196,7 +200,7 @@ impl AppState {
     /// None——调用方按"缺省 = 现状常量值"处理（G2-03/05/06/07 参数化默认值）。
     pub(crate) fn agent_for_runtime(&self, runtime: &Arc<AgentRuntime>) -> Option<AgentDef> {
         let agent_id = self.agent_id_for_runtime(runtime)?;
-        self.agents.lock().ok()?.get(&agent_id).cloned()
+        self.config.agents.lock().ok()?.get(&agent_id).cloned()
     }
 
     /// 按 runtime 实例解析注册表中的稳定 agent id。durable owner 与事件 journal
@@ -240,10 +244,12 @@ impl AppState {
 
     pub(crate) fn get_active_agent(&self) -> Result<AgentDef, PylonError> {
         let name = self
+            .config
             .active_agent
             .lock()
             .map_err(|e| PylonError::Acp(e.to_string()))?;
-        self.agents
+        self.config
+            .agents
             .lock()
             .map_err(|e| PylonError::Acp(e.to_string()))?
             .get(&*name)
@@ -252,10 +258,11 @@ impl AppState {
     }
 
     pub(crate) fn agent_cwd(&self) -> String {
-        self.active_agent
+        self.config
+            .active_agent
             .lock()
             .ok()
-            .and_then(|name| self.agents.lock().ok()?.get(&*name).cloned())
+            .and_then(|name| self.config.agents.lock().ok()?.get(&*name).cloned())
             .and_then(|a| a.cwd)
             .unwrap_or_else(|| ".".to_string())
     }
@@ -496,6 +503,7 @@ impl AppState {
             return Ok(());
         }
         let agent = self
+            .config
             .agents
             .lock()
             .map_err(|e| e.to_string())?
@@ -583,6 +591,7 @@ impl AppState {
             return Ok(());
         };
         let agent = self
+            .config
             .agents
             .lock()
             .map_err(|e| e.to_string())?

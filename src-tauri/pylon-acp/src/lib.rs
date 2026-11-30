@@ -37,7 +37,9 @@ pub use error::*;
 
 mod process;
 pub use process::ManagedChild;
+mod prediction;
 mod protocol;
+pub use prediction::PredictionLane;
 mod replay;
 mod windows_launch;
 pub use engine::RequestId;

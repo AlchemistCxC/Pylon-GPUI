@@ -68,6 +68,47 @@ function finiteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
+/** Normalize the two actions Peri sends on prediction_ready. Keep the original
+ * actions available to suites, including future kinds with no built-in effect. */
+function normalizePrediction(update: Record<string, unknown> | undefined, input: unknown, context: NormalizeContext): NormalizeResult {
+  const diagnostics: NormalizeDiagnostic[] = []
+  const actions = update?.actions
+  let suggestedText: string | undefined
+  let title: string | undefined
+  if (Array.isArray(actions)) {
+    for (const [index, action] of actions.entries()) {
+      const kind = isRecord(action) ? action.kind ?? action.type : undefined
+      if (isRecord(action) && kind === 'placeholder' && typeof action.text === 'string') {
+        suggestedText = stringField(action.text)
+      } else if (isRecord(action) && kind === 'set_title' && typeof action.title === 'string' && action.title.trim()) {
+        title = action.title.trim()
+      } else {
+        diagnostics.push(createDiagnostic(context, update, 'peri.prediction-action',
+          'Unsupported or malformed prediction action', ['actions', index]))
+      }
+    }
+  } else if (actions !== undefined) {
+    diagnostics.push(createDiagnostic(context, update, 'peri.prediction-action', 'Expected an array of prediction actions', ['actions']))
+  }
+  // An explicit empty text withdraws the suggestion even if the frame also
+  // carries an older placeholder action.
+  const placeholder = typeof update?.text === 'string' ? stringField(update.text) : suggestedText
+  const prediction: WorkbenchSemanticEvent = {
+    type: 'assist.prediction',
+    ...(placeholder !== undefined ? { placeholder } : {}),
+    ...(Array.isArray(actions) ? { actions: toJsonValue(actions) as readonly JsonValue[] } : {}),
+  }
+  const events = [makeEnvelope(prediction, input, context, update)]
+  if (title !== undefined) events.push(makeEnvelope({ type: 'session.title-updated', title }, input, context, update))
+  if (diagnostics.length > 0) {
+    events.push(makeEnvelope({ type: 'diagnostic.notice', level: 'info', code: 'peri.prediction-action',
+      message: 'Prediction contains unsupported or malformed actions',
+      data: { count: diagnostics.length, firstPath: [...diagnostics[0]!.path] },
+    }, input, context, update))
+  }
+  return { events, diagnostics }
+}
+
 function normalizePeriExtensionEvent(
   kind: string,
   update: Record<string, unknown> | undefined,
@@ -75,14 +116,7 @@ function normalizePeriExtensionEvent(
   context: NormalizeContext,
 ): NormalizeResult {
   if (kind === 'peri/prediction_ready') {
-    const placeholder = stringField(update?.text)
-    const actions = Array.isArray(update?.actions) ? toJsonValue(update?.actions) as readonly JsonValue[] : undefined
-    const event: WorkbenchSemanticEvent = {
-      type: 'assist.prediction',
-      ...(placeholder !== undefined ? { placeholder } : {}),
-      ...(actions !== undefined ? { actions } : {}),
-    }
-    return { events: [makeEnvelope(event, input, context, update)], diagnostics: [] }
+    return normalizePrediction(update, input, context)
   }
   if (kind === 'peri/agent_event_done') {
     const diagnostic = createDiagnostic(

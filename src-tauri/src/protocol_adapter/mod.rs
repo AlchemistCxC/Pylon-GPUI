@@ -626,6 +626,7 @@ pub(crate) fn protocol_adapter_catalog(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<ProtocolAdapterCatalog, PylonError> {
     let agents = state
+        .config
         .agents
         .lock()
         .map_err(|error| PylonError::Protocol(error.to_string()))?;

@@ -28,7 +28,7 @@ const INVENTORY = new Map([
   ['src-tauri/src/dispatcher/crash_reconnect.rs', 2], // use + agent_lifecycle：自动重连入 LifecycleOp 串行
   ['src-tauri/src/gateway/instance.rs', 5], // use + lifecycle_lock：实例 start/restart/stop/remove 整体串行
   ['src-tauri/src/gateway/qq/auth.rs', 3], // use + refresh_lock 单飞（生产 + 单飞语义测试本体）
-  ['src-tauri/src/lifecycle/config_cmds.rs', 4], // use + agent_lifecycle（reload）+ config_write_lock ×2（写序事务）
+  ['src-tauri/src/lifecycle/config_cmds.rs', 4], // use + agent_lifecycle（reload）+ config.write_lock ×2（写序事务）
   ['src-tauri/src/lifecycle/mod.rs', 9], // use + switch_lock → agent_lifecycle（switch/reconnect/restart 状态机 ×6 守卫）+ #451 预算注入锁（测试）
   ['src-tauri/src/pet/cmds.rs', 2], // use + pet_write_lock：写盘串行
   ['src-tauri/src/plugin_cmds/transaction.rs', 2], // use + 插件写事务锁：install/uninstall 整体串行

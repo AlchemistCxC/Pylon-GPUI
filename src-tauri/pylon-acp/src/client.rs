@@ -284,6 +284,7 @@ impl AcpClient {
             establishment_order: default_establishment_order(),
             client_generation: 0,
             backend: SdkBackend {
+                prediction: Arc::default(),
                 outbound,
                 next_id: Arc::new(AtomicU64::new(1)),
                 inbound: std::sync::Mutex::new(Some(NotificationInbox::new(
