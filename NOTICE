@@ -16,7 +16,7 @@ Apache License, Version 2.0 (see LICENSES/Apache-2.0.txt).
 
 Every file copied from codeg into this repository is registered, with its
 source path, sha256, license, modification summary and Pylon adapter, in
-src-tauri/vendor/acp/ORIGIN.md. Any modification made by Pylon to that code
+docs/upstream-acp-origin.md. Any modification made by Pylon to that code
 is recorded in the "modifications" field of the corresponding entry.
 
 ---
@@ -25,5 +25,8 @@ is recorded in the "modifications" field of the corresponding entry.
 
 - 锁定 commit：b2eec98ce8d082ad48803918dd9a21ab08d1d3d4
 - 许可证：Apache License 2.0（完整文本见 LICENSES/Apache-2.0.txt）
-- 逐文件来源、sha256、修改摘要与 Pylon adapter：src-tauri/vendor/acp/ORIGIN.md
+- 逐文件来源、sha256、修改摘要与 Pylon adapter：docs/upstream-acp-origin.md
 - 未在 ORIGIN.md 登记的 codeg 代码不得进入本仓库。
+
+Pylon GPUI is a native Rust derivative of Pylon. The ACP, core,
+foundations and test-agent crates originate from the upstream Pylon project.

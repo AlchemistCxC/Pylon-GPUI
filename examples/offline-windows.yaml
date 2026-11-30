@@ -1,0 +1,6 @@
+agents:
+  offline:
+    name: 离线测试 Agent
+    transport: subprocess
+    exe: ../target/debug/pylon-fake-agent.exe
+    args: ["--scenario", "prompt"]

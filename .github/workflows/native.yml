@@ -1,0 +1,24 @@
+name: Windows native
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo build --locked --bin pylon-gpui
+      - run: cargo build --locked -p pylon-fake-agent --features test-agent
+      - run: cargo test --locked --workspace --features pylon-fake-agent/test-agent
+      - name: Verify ACP over a real child process
+        shell: pwsh
+        run: |
+          $env:PYLON_GPUI_TEST_AGENT = (Resolve-Path target/debug/pylon-fake-agent.exe).Path
+          cargo test --locked -p pylon-gpui acp::tests -- --ignored
+      - run: cargo clippy --locked --workspace --all-targets --features pylon-fake-agent/test-agent --no-deps -- -D warnings

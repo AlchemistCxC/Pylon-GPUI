@@ -1,4 +1,0 @@
-# 项目级工具链锁定：此项目使用 MSVC 工具链构建（2026-09-01 决定，替代 GNU）
-# 全局 rustup default 亦为 MSVC；想切回 GNU 时改 channel 为 stable-x86_64-pc-windows-gnu
-[toolchain]
-channel = "stable-x86_64-pc-windows-msvc"

@@ -1,0 +1,34 @@
+[package]
+name = "pylon-gpui"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "A native GPUI client for local ACP agents"
+default-run = "pylon-gpui"
+
+[workspace]
+resolver = "2"
+members = ["crates/pylon-acp", "crates/pylon-core", "crates/pylon-foundations", "crates/pylon-fake-agent"]
+
+[workspace.lints.clippy]
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui = "=0.2.2"
+gpui-component = "=0.5.1"
+pylon-acp = { path = "crates/pylon-acp" }
+pylon-core = { path = "crates/pylon-core" }
+pylon-foundations = { path = "crates/pylon-foundations" }
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yml = "0.0.13"
+tempfile = "3"
+serde_ignored = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+agent-client-protocol-schema = "1.9.1"
+
+[profile.dev]
+debug = 0
