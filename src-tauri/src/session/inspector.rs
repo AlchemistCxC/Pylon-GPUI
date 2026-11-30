@@ -171,6 +171,7 @@ pub(crate) async fn session_inspector(
         })
         .collect();
     let active_id = state
+        .config
         .active_agent
         .lock()
         .map_err(|e| e.to_string())?

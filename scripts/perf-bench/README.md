@@ -236,3 +236,13 @@ cd <副本>/ && WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9
 注入合成回合走应用自己的写路径：`__TAURI_INTERNALS__.invoke('evt_append', { events, expectedRevision: null })`。
 两个坑（照抄开发记录，别重新踩）：① 缺 user 起始帧时工具事件被终态栅栏判为 late-event 整批丢弃；
 ② 事件类型由 `rawPayload.update.sessionUpdate` 推导，不由入参 `eventType` 决定。
+
+### 工具拍与开发进程故障探针
+
+`python scripts/perf-bench/provider-tool-runs.py <snapshot.sqlite3>` 读取独立的 SQLite 备份。可以用 SQLite 的 `.backup` 获取包含已提交 WAL 的快照。输出仅含计数与字节数。命中条件是生产 `turn.unit` 中实际存在 `tool-run` 段。每个命中单元在 compact 读中占一行，`original_rows` 汇总其原始行数。对仍保留全部原拍的单元，`complete_pairs` 统计配对数，两个 `paired_*_payload_bytes` 累加对应 raw 与 typed 两列的 UTF-8 字节数。已裁剪单元仍参与行数及 `unit_payload_bytes` 统计。两列字节口径不含 SQLite 页开销及 IPC 信封。零命中表示此快照没有观测到折叠段。
+
+在仓库根目录运行 `bun scripts/perf-bench/observe-tauri-dev.mts` 可经正常的 `bun run tauri dev` 入口观察 #614。Tauri 参数可追加在命令末尾。探针向标准输出打印启动时间、应用完成 setup、每分钟存活、replay 断连、panic、子进程报告的退出码以及 CLI 的实际退出码。构建卷可用字节取自 `CARGO_TARGET_DIR`，未设置时采用仓库的 `src-tauri/target`。使用终端重定向可保留 JSON 行供下次比对；会话正文、启动命令参数和完整日志均不会输出。
+
+### 关闭长会话后回收正文（#756）
+
+使用支持直接执行 TypeScript 的 Node 运行 `node --expose-gc scripts/perf-bench/closed-session.mjs`。探针在同一进程预热，装载 50,000 条消息，经过工作台、聊天行、查找与列表投影后销毁宿主，跨事件循环执行 GC。输出的 deltaBytes 是相对预热后的 JS 堆增量，retained 依次报告受测数组的 WeakRef。仍有数组存活时，退出码为 1。进程工作集和原生窗口资源需要另外测量。

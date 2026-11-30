@@ -7,6 +7,7 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 import { activateInterfaceMode, resetThemeForActiveInterfaceMode } from '../activateInterfaceMode.ts'
+import { createBuiltinShellCommandDefinitions } from '../../../plugins/core/shell/builtinShellCommands.ts'
 import { PRESET_ZONES, deriveGlobalStatus } from '../../../domains/theme/presetReducer.ts'
 import { THEME_PRESET_KEYS } from '../../../domains/theme/themeFieldDefs.ts'
 import { useThemeStore } from '../../../domains/theme/themeStore.ts'
@@ -79,6 +80,19 @@ describe('#607 刀3a · 切换＝重置（同一条路径）', () => {
     // 已注册但无默认单的**插件模式**回落 DEFAULTS 的整条链由
     // `pluginInterfaceMode.integration.solid.test.tsx` 用真实注册表覆盖。
     expect(activateInterfaceMode('not-registered')).toBe(false)
+  })
+
+  it('theme.reset 与设置页共用模式落点并报告命令结果', async () => {
+    const command = createBuiltinShellCommandDefinitions().find(entry => entry.id === 'theme.reset')!
+    expect(activateInterfaceMode('tactical-blue')).toBe(true)
+    const expected = snapshot()
+    useThemeStore.getState().setZoneField('global', { accent: '#000000' })
+    usePresentationPreferenceStore.getState().setActiveProfileId('other.profile')
+    expect(await command.execute!({ commandId: command.id })).toEqual({ reset: true })
+    expect(snapshot()).toEqual(expected)
+
+    useInterfaceModeStore.setState({ interfaceMode: 'unregistered' })
+    expect(await command.execute!({ commandId: command.id })).toEqual({ reset: false })
   })
 
   it('蓝调战术：可切换 / 可重置，落点是它的默认单（含蓝调配色）', () => {

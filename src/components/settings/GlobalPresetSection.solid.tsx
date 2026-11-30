@@ -1,5 +1,5 @@
 /** @jsxImportSource solid-js */
-import { createMemo, createSignal, For, Show } from 'solid-js'
+import { batch, createMemo, createSignal, For, Show } from 'solid-js'
 import { createZustandSignal } from '../../infrastructure/state/solidStoreBridge.ts'
 import { useThemeStore } from '../../domains/theme/themeStore'
 import { useCustomPresetStore } from '../../domains/theme/customPresetStore'
@@ -10,6 +10,7 @@ import type { PresetApplyResult } from '../../domains/theme/presetBundle.ts'
 import { deriveGlobalStatus } from '../../domains/theme/presetReducer'
 import { fallbackPresetChip, INTERFACE_MODE_PRESET_BUCKET, presetsForInterfaceMode } from '../../domains/theme/presets/index.ts'
 import { useInterfaceModeStore } from '../../domains/interface/interfaceModeStore.ts'
+import { zonePresetsFor, type ChatPresetAxis, type ZonePresetEntry } from '../../domains/theme/zones/index.ts'
 import type { ZoneName } from '../../domains/theme/themeFieldDefs'
 import { ZoneGroupFields, type RenderCtx } from './themeFieldRenderer.solid.tsx'
 import InterfaceModePicker from './InterfaceModePicker.solid.tsx'
@@ -21,6 +22,40 @@ interface GlobalPresetSectionProps {
   /** 声明式字段组渲染上下文（原由 Settings.tsx 注入 children，#515 同批改 solid 直连）。 */
   ctx: RenderCtx
   density?: 'basic' | 'standard' | 'all'
+  onApplyZonePreset: (zone: ZonePresetEntry['zone'], entry: ZonePresetEntry) => void
+}
+
+const assemblyRows: readonly { zone: ZonePresetEntry['zone']; axis?: ChatPresetAxis; label: string }[] = [
+  { zone: 'global', label: '全局' }, { zone: 'sidebar', label: '侧栏' },
+  { zone: 'chat', axis: 'style', label: '消息样式' }, { zone: 'chat', axis: 'color', label: '消息配色' },
+  { zone: 'cc', label: '中控台' }, { zone: 'right', label: '右栏' },
+]
+
+function PresetAssembly(props: { mode: string; apply: GlobalPresetSectionProps['onApplyZonePreset'] }) {
+  const customEntries = createZustandSignal(useCustomPresetStore, state => state.zonePresetEntries)
+  const [selected, setSelected] = createSignal<Record<string, string>>({})
+  const rows = createMemo(() => assemblyRows.map(row => ({
+    ...row, entries: zonePresetsFor(props.mode, row.zone, customEntries(), row.axis),
+  })))
+  const selection = createMemo(() => rows().flatMap(row => {
+    const id = selected()[row.label]
+    return id ? [{ zone: row.zone, entry: row.entries.find(entry => entry.id === id && !entry.stale) }] : []
+  }))
+  return <>
+    <For each={rows()}>{row => <label class="flex items-center gap-2">
+      <span>{row.label}</span>
+      <select aria-label={`组装·${row.label}`} class="set-input" value={selected()[row.label] ?? ''}
+        onChange={event => setSelected({ ...selected(), [row.label]: event.currentTarget.value })}>
+        <option value="">保留当前</option>
+        <For each={row.entries}>{entry => <option value={entry.id} disabled={entry.stale}>{entry.label}</option>}</For>
+      </select>
+    </label>}</For>
+    <button type="button" class="ps-btn sm" disabled={selection().length === 0 || selection().some(row => !row.entry)}
+      onClick={() => batch(() => {
+        for (const { zone, entry } of selection()) if (entry) props.apply(zone, entry)
+        setSelected({})
+      })}>应用组合</button>
+  </>
 }
 
 /**
@@ -39,7 +74,7 @@ export default function GlobalPresetSection(props: GlobalPresetSectionProps) {
   const modeBucket = () => INTERFACE_MODE_PRESET_BUCKET[currentInterfaceMode()]
   /** #116 子项 7：预设行兜底 chip 的口径见 presets.ts 的 fallbackPresetChip。 */
   const fallbackPresetChipView = createMemo(() => fallbackPresetChip(globalStatus(), customPresets().map(preset => preset.id)))
-  // 刀5（#201，UI 二次修订 2026-09-19）：当前模式不在归属表内（如 tactical-blue）⇒ 整组不出现。
+  // 插件模式没有出厂桶时省略预设组。
 
   // #116 子项 9：破坏性操作（删除自定义预设）两段式确认——#520 K 域起由
   // ui/ConfirmArmButton 统一承载（armed 态带影响面 hint，3s 未确认自动回弹）。
@@ -139,6 +174,11 @@ export default function GlobalPresetSection(props: GlobalPresetSectionProps) {
               ? '当前为自定义 — 可保存为新预设或覆盖已有自定义预设'
               : '选择预设后修改任意外观参数，自动切换为自定义'}
           </div>
+          <Group title="按区域组装" defaultOpen={false}>
+            <Show when={currentInterfaceMode()} keyed>{mode =>
+              <PresetAssembly mode={mode} apply={props.onApplyZonePreset} />
+            }</Show>
+          </Group>
           <div class="set-custom-preset-save">
             <input class="set-input" value={customPresetName()} onInput={event => setCustomPresetName(event.currentTarget.value)} placeholder="自定义预设名称" />
             {/* A3：保存必须命名——空名禁用按钮（数据层 saveCustomPresetReducer 抛错兜底），不再静默 return */}

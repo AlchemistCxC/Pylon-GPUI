@@ -182,7 +182,7 @@ impl<R: tauri::Runtime> CrashReconnectHandler<R> {
                                 .lock()
                                 .unwrap_or_else(|poison| poison.into_inner());
                             let active_guard = reconnect_handles
-                                .active_agent
+                                .config.active_agent
                                 .lock()
                                 .unwrap_or_else(|poison| {
                                     tracing::warn!(
@@ -203,7 +203,7 @@ impl<R: tauri::Runtime> CrashReconnectHandler<R> {
                         }
                         // #680：AgentDef 按本 runtime 的 agent id 取（reload 可能
                         // 已删除该 agent）；取不到时不再裸 break，见 abandon_reconnect。
-                        let agent = match reconnect_handles.agents.lock() {
+                        let agent = match reconnect_handles.config.agents.lock() {
                             Ok(agents) => agents.get(&reconnect_agent_id).cloned(),
                             Err(poison) => {
                                 tracing::warn!(
@@ -248,7 +248,7 @@ impl<R: tauri::Runtime> CrashReconnectHandler<R> {
                                     poison.into_inner()
                                 });
                             let active_guard = reconnect_handles
-                                .active_agent
+                                .config.active_agent
                                 .lock()
                                 .unwrap_or_else(|poison| {
                                     tracing::warn!(

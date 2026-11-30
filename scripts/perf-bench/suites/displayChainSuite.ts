@@ -10,7 +10,7 @@
 // - `append-delta`：文本 delta 每拍换新 messages 数组（生产 applyLive 的形状）——全价读数；
 // - `usage-only`：tool/usage 等事件不改 messages 引用（reduceTool 只换 activities+timeline），
 //   #441-A 的引用门控落地后这条读数应趋近 0——**当前（门控前）与全价相同，此行即改前基线**。
-import { chatRowDescriptorsOf } from '../../../src/domains/chat/chatRowPipeline.ts'
+import { createChatRowProjector } from '../../../src/domains/chat/chatRowPipeline.ts'
 import { messageLookupsOf } from '../../../src/domains/chat/messageLookups.ts'
 import { prepareMessagesOf } from '../../../src/domains/chat/messagePipeline.ts'
 import type { Message } from '../../../src/domains/chat/messageTypes.ts'
@@ -46,6 +46,7 @@ function chainCase(id: string, meta: CaseMeta, rows: number, mode: 'append-delta
   // append-delta 模拟「文本 delta 每拍换新 messages」：view 每拍新建 + 尾行引用在两变体间
   // 交替——四门全部失效、B 增量的失配段每拍重建，读数即全价。
   let frozenView: readonly Message[] | undefined
+  const chatRowDescriptorsOf = createChatRowProjector()
   let previousItems: readonly MessageListItem[] = []
   let runIndex = 0
   const view = (): readonly Message[] => {

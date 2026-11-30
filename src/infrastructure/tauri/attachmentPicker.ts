@@ -1,8 +1,10 @@
 import type { WorkbenchAttachment } from '../../domains/workbench/workbenchCommandFacade.ts'
+import { tauriInvokeTransport } from '../acp/tauriTransport.ts'
+import { hasTauriRuntime, isBrowserMockRuntime, type TauriWindow } from './env.ts'
 
 /**
  * 附件选择端口。ACP 的 `attachments` 是本地路径数组，所以这里只产出路径与展示元数据；
- * 真正的读取发生在 Agent 侧。浏览器预览没有原生对话框，调用方拿到空数组即可。
+ * ACP 出站时由宿主读取文件。浏览器预览没有桌面附件端口。
  */
 
 const MEDIA_TYPES: Readonly<Record<string, string>> = {
@@ -52,6 +54,26 @@ export function attachmentsFromPaths(paths: readonly string[]): WorkbenchAttachm
     out.push(attachmentFromPath(path))
   }
   return out
+}
+
+/** DataTransferItem is only readable during paste dispatch; capture the File synchronously. */
+export function clipboardImages(data: DataTransfer | null): File[] {
+  if (!data || typeof window === 'undefined' || !hasTauriRuntime(window as TauriWindow) || isBrowserMockRuntime()) return []
+  const images: File[] = []
+  for (const item of data.items) {
+    if (item.kind !== 'file' || !item.type.startsWith('image/')) continue
+    const file = item.getAsFile()
+    if (file) images.push(file)
+  }
+  return images
+}
+
+export async function cacheClipboardImage(file: File): Promise<WorkbenchAttachment> {
+  // Match ACP's default single-file budget before allocating the IPC buffer.
+  if (file.size > 10 * 1024 * 1024) throw new Error('单张粘贴图片最大为 10 MiB')
+  const path = await tauriInvokeTransport('cache_clipboard_image', await file.arrayBuffer())
+  if (typeof path !== 'string' || !path) throw new Error('没有取得图片缓存路径')
+  return attachmentFromPath(path)
 }
 
 export interface AttachmentDropPoint {

@@ -1,7 +1,7 @@
 /**
  * CC-23 接续单 v3：关闭动作族的端口通知——关闭「会话现场类」（工作台类，kind
  * `'agent'`）sheet 时经 `workspaceSheetClosePort` 通知接线端（清中控编辑态）；
- * 关闭设置等其它类 sheet 不通知（「进入布局编辑器」= 置位 + 仅关设置页，必须不被误伤）。
+ * 关闭设置等其它类 sheet 不通知；中控的编辑会话可继续使用。
  *
  * 域侧只钉「通知与否」（是否处于编辑态由接线端判定，见 App 组合根
  * `app/bootstrap/workspaceSheetCloseWiring`；端到端断言在接线测试文件）。

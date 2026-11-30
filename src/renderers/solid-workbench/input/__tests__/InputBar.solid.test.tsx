@@ -11,6 +11,7 @@ import { createPluginIdentity } from '../../../../plugin-runtime/pluginIdentity.
 import { createWorkbenchEnvelope, type WorkbenchEventEnvelope } from '../../../../domains/workbench/events/workbenchEventSchema.ts'
 import { projectWorkbench } from '../../../../domains/workbench/workbenchProjector.ts'
 import type { InputPredictionProvider } from '../../../../infrastructure/prediction/inputPredictionProvider.ts'
+import * as desktopTransport from '../../../../infrastructure/acp/tauriTransport.ts'
 
 const modelCommand = getCommandRegistry().register(
   createPluginIdentity('test.solid-input', 'solid-input-test'),
@@ -835,6 +836,81 @@ describe('#699 输入区附件', () => {
     fireEvent.click(screen.getByRole('button', { name: '添加附件' }))
     await waitFor(() => expect(services.commands.calls.filter(call => call.command === 'attach')).toHaveLength(2))
     expect(document.querySelectorAll('.input-attachment')).toHaveLength(1)
+  })
+})
+
+describe('#700 图片粘贴', () => {
+  const pastedFile = (type: string, size = 3) => {
+    const file = new File(['img'], 'clipboard', { type })
+    Object.defineProperties(file, {
+      size: { value: size },
+      arrayBuffer: { value: vi.fn(async () => new Uint8Array([1, 2, 3]).buffer) },
+    })
+    return { kind: 'file', type, getAsFile: () => file }
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it('串行保存，按发起会话收件；落盘期间不能抢发，完成后路径随文本发送', async () => {
+    const { services, textarea, switchSession } = renderInput()
+    vi.stubGlobal('__TAURI_INTERNALS__', {})
+    let finish!: (path: string) => void
+    const invoke = vi.spyOn(desktopTransport, 'tauriInvokeTransport')
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce('/cache/paste-two.jpg')
+    fireEvent.input(textarea, { target: { value: '两张图' } })
+    const allowed = fireEvent.paste(textarea, { clipboardData: {
+      items: [pastedFile('image/png'), pastedFile('image/jpeg')], types: ['Files'],
+    } })
+    expect(allowed).toBe(false)
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    expect(services.commands.calls).toEqual([])
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1))
+    expect(invoke).toHaveBeenCalledWith('cache_clipboard_image', new Uint8Array([1, 2, 3]).buffer)
+    switchSession('session-b')
+    finish('/cache/paste-one.png')
+    await waitFor(() => expect(services.sessionUi.get('session-a', 'attachments', [])).toHaveLength(2))
+    expect(document.querySelectorAll('.input-attachment')).toHaveLength(0)
+    switchSession('session-a')
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    await waitFor(() => expect(services.commands.calls.at(-1)).toMatchObject({
+      command: 'send',
+      args: ['session-a', { text: '两张图', attachments: [
+        { id: '/cache/paste-one.png', mediaType: 'image/png' },
+        { id: '/cache/paste-two.jpg', mediaType: 'image/jpeg' },
+      ] }],
+    }))
+  })
+
+  it('超限文件不读字节，同行合法图片仍添加，混合文本按原生粘贴', async () => {
+    const { textarea } = renderInput()
+    vi.stubGlobal('__TAURI_INTERNALS__', {})
+    const invoke = vi.spyOn(desktopTransport, 'tauriInvokeTransport').mockResolvedValue('/cache/paste-ok.png')
+    const large = pastedFile('image/png', 10 * 1024 * 1024 + 1)
+    expect(fireEvent.paste(textarea, { clipboardData: {
+      items: [large, pastedFile('image/png'), pastedFile('application/pdf')], types: ['Files', 'text/plain'],
+    } })).toBe(true)
+    expect(await screen.findByText('paste-ok.png')).toBeTruthy()
+    expect(screen.getByRole('alert')).toHaveTextContent('10 MiB')
+    expect(large.getAsFile().arrayBuffer).not.toHaveBeenCalled()
+    expect(invoke).toHaveBeenCalledTimes(1)
+  })
+
+  it('普通文本、非图片、浏览器预览均交回浏览器', () => {
+    const { textarea } = renderInput()
+    const invoke = vi.spyOn(desktopTransport, 'tauriInvokeTransport')
+    const image = { clipboardData: { items: [pastedFile('image/png')], types: ['Files'] } }
+    expect(fireEvent.paste(textarea, image)).toBe(true)
+    vi.stubGlobal('__TAURI_INTERNALS__', {})
+    expect(fireEvent.paste(textarea, { clipboardData: {
+      items: [pastedFile('text/plain'), { kind: 'string', type: 'text/plain' }], types: ['text/plain'],
+    } })).toBe(true)
+    vi.stubGlobal('__PYLON_BROWSER_MOCK__', true)
+    expect(fireEvent.paste(textarea, image)).toBe(true)
+    expect(invoke).not.toHaveBeenCalled()
   })
 })
 

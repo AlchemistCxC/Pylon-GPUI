@@ -1,5 +1,5 @@
 /** @jsxImportSource solid-js */
-import type { JSX } from 'solid-js'
+import { createMemo, Show, type JSX } from 'solid-js'
 import { formatUsagePercent, formatUsageTokens } from '../../../domains/theme/tokenFormat.ts'
 import type { CcWidgetGroupId } from '../../../domains/cc/widgetDefinitions.ts'
 import { resolveContextUsage } from '../../../domains/workbench/session/sessionSurface.ts'
@@ -86,7 +86,7 @@ export function createCcWidgetRenderers(ctx: CcWidgetRenderContext): CcWidgetRen
       // S11 用量控件：按钮型外观、不可点击（无 onClick / 无菜单 / 无 aria-haspopup）。
       // 外观沿用 model 控件的外观字段 —— 本控件不新增属性字段（S11 拍板「光秃秃」），
       // 但必须与 model/reasoning/mode 是同一族按钮，否则会退化成裸文字。
-      const usage = () => resolveContextUsage(ctx.runtime().document?.session.usage)
+      const usage = createMemo(() => resolveContextUsage(ctx.runtime().document?.session.usage), {})
       const limit = () => usage().limit
       const pillStyle = () => ({
         height: `${ctx.appearance().modelHeight ?? 28}px`,
@@ -101,6 +101,9 @@ export function createCcWidgetRenderers(ctx: CcWidgetRenderContext): CcWidgetRen
       })
       return <span class="cc-usage-pill" style={pillStyle()}>
         <span class="cc-usage-count">{usage().used !== undefined ? formatUsageTokens(usage().used!) : '—'}/{limit() && limit()! > 0 ? formatUsageTokens(limit()!) : '—'}</span>
+        <Show when={usage().percent !== undefined}>
+          <meter class="w-7 shrink-0" aria-label="上下文占用" min={0} max={100} value={Math.min(100, usage().percent!)} />
+        </Show>
         <span class="cc-usage-percent">{usage().percent !== undefined ? formatUsagePercent(usage().percent! / 100) : '—'}</span>
       </span>
     },

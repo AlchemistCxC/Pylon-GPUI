@@ -263,7 +263,7 @@ const TERMINAL_DEFAULT_THEME: Partial<ThemeSettings> = {
  * 两条「默认预设」的**类型**：在 `GlobalPreset` 之上把 `theme` 收回**必填**。
  *
  * `GlobalPreset.theme` 从刀3 起是可选（10 套出厂预设由区域引用表算值），但这两条按定义
- * 走"直给 `theme`"路径 ⇒ 用类型把这条不变量钉住：消费方（`store.resetTheme`）拿到的一定是
+ * 走"直给 `theme`"路径 ⇒ 用类型把这条不变量钉住：消费方（隐藏默认单的出厂材料）拿到的一定是
  * 有值的 theme，不需要 `?? {}` 之类的兜底（那种兜底会把默认预设的值悄悄清空）。
  */
 export interface DefaultPreset extends GlobalPreset {
@@ -285,7 +285,7 @@ export const DEFAULT_PRESETS: Readonly<Record<'gui' | 'terminal', DefaultPreset>
   }),
 })
 
-/** 当前界面模式对应的默认预设（**未登记模式 ⇒ undefined** ⇒ 调用方回落 `DEFAULTS`）。 */
+/** GUI / 终端出厂基础材料；模式的整份默认主题由 modeLandingPlan 装配。 */
 export function defaultPresetForInterfaceMode(interfaceMode: string): DefaultPreset | undefined {
   const bucket = INTERFACE_MODE_PRESET_BUCKET[interfaceMode]
   return bucket ? DEFAULT_PRESETS[bucket] : undefined

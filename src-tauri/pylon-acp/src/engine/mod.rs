@@ -99,6 +99,7 @@ pub fn spawn_sdk_client(
     let crashed_eof = crashed.clone();
     let crashed_watch_eof = crashed_watch.clone();
     let wire = config.wire.clone();
+    let prediction = config.prediction;
     // #99：spill 续投泵（inbox 满时的续投者；过载后退出）。
     let _pump = spawn_inbound_pump(relay.clone());
     tokio::spawn(async move {
@@ -107,6 +108,7 @@ pub fn spawn_sdk_client(
             .name(config.name)
             .on_receive_dispatch(
                 move |message: Dispatch<UntypedMessage, UntypedMessage>, _cx| {
+                    let prediction = prediction.clone();
                     let relay = relay.clone();
                     let replay_events = replay_events.clone();
                     let active_replay_requests = active_replay_requests.clone();
@@ -121,6 +123,15 @@ pub fn spawn_sdk_client(
                             }
                             Dispatch::Request(request, responder) => {
                                 // A1b：登记 Responder 供 `ResponderHandle::Sdk` 锁外应答。
+                                let (method, params) = request.into_parts();
+                                if prediction.intercept(&method, &params) {
+                                    wire.take_inbound_ordinal();
+                                    let _ = responder.respond_with_error(agent_client_protocol::Error::new(
+                                        i32::from(agent_client_protocol_schema::v1::ErrorCode::MethodNotFound),
+                                        "Host requests are unavailable in an input prediction",
+                                    ));
+                                    return Ok(Handled::Yes);
+                                }
                                 let id = sdk_request_id_to_pylon(responder.id());
                                 if let Some(id) = &id {
                                     if let Ok(mut pending) = pending_requests.lock() {
@@ -129,7 +140,6 @@ pub fn spawn_sdk_client(
                                 }
                                 // 所有权移交：SDK 已把帧解析成拥有所有权的消息，
                                 // `params().clone()` 会按载荷大小再拷一遍（#666）。
-                                let (method, params) = request.into_parts();
                                 let mut classified = ClassifiedMessage::live(RawMessage {
                                     id,
                                     kind: super::AcpKind::from_method(Some(&method)),
@@ -148,6 +158,10 @@ pub fn spawn_sdk_client(
                             }
                             Dispatch::Notification(notification) => {
                                 let (method, params) = notification.into_parts();
+                                if prediction.intercept(&method, &params) {
+                                    wire.take_inbound_ordinal();
+                                    return Ok(Handled::Yes);
+                                }
                                 let mut classified = ClassifiedMessage::live(RawMessage {
                                     id: None,
                                     kind: super::AcpKind::from_method(Some(&method)),
@@ -347,9 +361,11 @@ pub fn spawn_sdk_engine(
         let _ = child_crashed_watch.send(true);
     });
 
+    let prediction = Arc::<crate::PredictionLane>::default();
     let join = spawn_sdk_client(
         SdkEngineConfig {
             name: agent.name.clone(),
+            prediction: prediction.clone(),
             wire,
         },
         relay,
@@ -364,6 +380,7 @@ pub fn spawn_sdk_engine(
     );
 
     Ok(SdkBackend {
+        prediction,
         outbound: outbound_tx,
         next_id: Arc::new(AtomicU64::new(1)),
         inbound: std::sync::Mutex::new(Some(NotificationInbox::new(updates_rx, control_rx))),
@@ -387,6 +404,7 @@ mod tests {
     pub(crate) fn engine_config() -> SdkEngineConfig {
         SdkEngineConfig {
             name: "pylon-engine-test".to_string(),
+            prediction: Arc::default(),
             wire: AcpWireHub::new(
                 RuntimeCorrelation {
                     agent_id: "test".into(),

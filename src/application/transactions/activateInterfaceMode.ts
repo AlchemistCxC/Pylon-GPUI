@@ -100,13 +100,13 @@ function resolveActivatableMode(mode: InterfaceMode, ports: InterfaceModeTransac
  * - 未登记该模式的默认单（插件模式）⇒ 回落整份 `DEFAULTS`（不报错、不悬空）；
  * - 材料不带身份 ⇒ 不写 `activeProfileId`（保持原值）。
  */
-function applyModeDefaultLanding(
+export function applyModeDefaultLanding(
   mode: InterfaceMode,
-  ports: InterfaceModeTransactionPorts,
   source: SettingWriteSource,
+  ports: InterfaceModeTransactionPorts = defaultPorts,
 ): void {
   const plan = planModeDefaultForInterfaceMode(mode)
-  ports.theme.getState().applyLandingPlan(plan?.theme ?? structuredClone(DEFAULTS), source)
+  ports.theme.getState().applyLandingPlan(plan?.theme ?? DEFAULTS, source)
   if (plan?.styleProfileId !== undefined) {
     ports.presentation.getState().setActiveProfileId(plan.styleProfileId)
   }
@@ -121,7 +121,7 @@ function applyModeDefaultLanding(
 export function activateInterfaceMode(mode: InterfaceMode, ports: InterfaceModeTransactionPorts = defaultPorts): boolean {
   const modeContribution = resolveActivatableMode(mode, ports)
   if (!modeContribution) return false
-  try { applyModeDefaultLanding(mode, ports, 'interface-mode') } catch { return false }
+  try { applyModeDefaultLanding(mode, 'interface-mode', ports) } catch { return false }
   ports.interfaceMode.getState().setInterfaceMode(mode)
   return true
 }
@@ -131,7 +131,7 @@ export function resetThemeForActiveInterfaceMode(ports: InterfaceModeTransaction
   const mode = ports.interfaceMode.getState().interfaceMode
   const modeContribution = resolveActivatableMode(mode, ports)
   if (!modeContribution) return false
-  try { applyModeDefaultLanding(mode, ports, 'theme-reset') } catch { return false }
+  try { applyModeDefaultLanding(mode, 'theme-reset', ports) } catch { return false }
   return true
 }
 

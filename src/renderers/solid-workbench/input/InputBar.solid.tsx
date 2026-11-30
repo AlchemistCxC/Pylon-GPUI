@@ -12,7 +12,7 @@ import { ASSIST_PREDICTION_CONSUMED_KEY } from '../../../domains/workbench/sessi
 import { createCommandPaletteModel, resolvePaletteKeyAction } from './createCommandPaletteModel.solid.tsx'
 import { createInputPredictionController } from './createInputPredictionController.solid.tsx'
 import type { InputPredictionProvider } from '../../../infrastructure/prediction/inputPredictionProvider.ts'
-import { attachmentsFromPaths, attachmentNameForPath, subscribeAttachmentDrop } from '../../../infrastructure/tauri/attachmentPicker.ts'
+import { attachmentsFromPaths, attachmentNameForPath, cacheClipboardImage, clipboardImages, subscribeAttachmentDrop } from '../../../infrastructure/tauri/attachmentPicker.ts'
 import { getFontContributionRegistry } from '../../../plugin-runtime/runtimeServices.ts'
 import { ArrowUp, ListPlus, Paperclip } from 'lucide'
 import { LucideIcon } from '../../../components/LucideIcon.solid.tsx'
@@ -63,6 +63,9 @@ export function SolidInputBar(props: SolidInputBarProps) {
   )
   const [queueSendingSessions, setQueueSendingSessions] = createSignal<ReadonlySet<string>>(new Set())
   const [pickingAttachments, setPickingAttachments] = createSignal(false)
+  const [pasteBySession, setPasteBySession] = createSignal(new Map<string | null, Promise<void>>())
+  const savingPaste = () => pasteBySession().has(sessionId())
+  let clipboardWrites = Promise.resolve()
   const paletteId = `commands-${createUniqueId()}`
   let disposed = false
   onCleanup(() => { disposed = true })
@@ -205,6 +208,7 @@ export function SolidInputBar(props: SolidInputBarProps) {
     draft,
     history,
     hasAttachments: () => attachments().length > 0,
+    active: () => !workbench.paused() && workbench.input().visibility !== 'background' && !workbench.input().replayReadonly,
     hasActiveSuggestions: () => palette.visibleSuggestions().length > 0,
     consumed: consumedPrediction,
     consume: key => setConsumedPrediction(key),
@@ -407,7 +411,10 @@ export function SolidInputBar(props: SolidInputBarProps) {
 
   createEffect(() => {
     const id = sessionId()
-    const generating = runtime().generating
+    const snapshot = runtime()
+    // Session selection and its runtime projection may arrive in separate updates.
+    if (snapshot.sessionId !== id && snapshot.sessionId !== workbench.input().sessionSource) return
+    const generating = snapshot.generating
     const first = queue()[0]
     const sending = id ? queueSendingSessions().has(id) : false
     if (id !== autoQueueSessionId) {
@@ -423,22 +430,32 @@ export function SolidInputBar(props: SolidInputBarProps) {
     void sendQueued(first)
   })
 
-  /** A system picker can outlive a session switch. Its result belongs to its initiating session. */
+  /** Picker and clipboard completions belong to the draft that initiated them. */
+  const attachmentReceiver = () => {
+    const id = sessionId()
+    const ui = id ? workbench.sessionUi.capture(id) : undefined
+    return async (load: () => Promise<readonly WorkbenchAttachment[]>) => {
+      if (disposed) return
+      try {
+        const picked = await load()
+        if (disposed || picked.length === 0) return
+        if (ui) ui.update<readonly WorkbenchAttachment[]>('attachments', [], previous => mergeAttachments(previous, picked))
+        else if (sessionId() === id) setAttachments(previous => mergeAttachments(previous, picked))
+      } catch (error) {
+        if (disposed) return
+        const message = `添加附件失败：${error instanceof Error ? error.message : String(error)}`
+        if (ui) ui.set('input-error', message)
+        else if (sessionId() === id) setSendError(message)
+      }
+    }
+  }
+
   const attachFiles = async () => {
     if (isDisabled() || pickingAttachments()) return
     const id = sessionId()
-    const ui = id ? workbench.sessionUi.capture(id) : undefined
     setPickingAttachments(true)
     try {
-      const picked = await workbench.commands.attach(id ?? '')
-      if (disposed || picked.length === 0) return
-      if (ui) ui.update<readonly WorkbenchAttachment[]>('attachments', [], previous => mergeAttachments(previous, picked))
-      else if (sessionId() === id) setAttachments(previous => mergeAttachments(previous, picked))
-    } catch (error) {
-      if (disposed) return
-      const message = `添加附件失败：${error instanceof Error ? error.message : String(error)}`
-      if (ui) ui.set('input-error', message)
-      else if (sessionId() === id) setSendError(message)
+      await attachmentReceiver()(() => workbench.commands.attach(id ?? ''))
     } finally {
       if (!disposed) {
         setPickingAttachments(false)
@@ -447,13 +464,33 @@ export function SolidInputBar(props: SolidInputBarProps) {
     }
   }
 
+  const onPaste = (event: ClipboardEvent) => {
+    if (isDisabled()) return
+    const images = clipboardImages(event.clipboardData)
+    if (images.length === 0) return
+    if (!event.clipboardData?.types.includes('text/plain')) event.preventDefault()
+    const id = sessionId()
+    const receive = attachmentReceiver()
+    const write = clipboardWrites.then(async () => {
+      // A multi-image paste allocates at most one binary IPC buffer at a time.
+      for (const image of images) await receive(async () => [await cacheClipboardImage(image)])
+    })
+    setPasteBySession(previous => new Map(previous).set(id, write))
+    clipboardWrites = write.finally(() => {
+      if (pasteBySession().get(id) !== write) return
+      const pending = new Map(pasteBySession())
+      pending.delete(id)
+      setPasteBySession(pending)
+    })
+  }
+
   const removeAttachment = (id: string) => {
     setAttachments(previous => previous.filter(item => item.id !== id))
     queueMicrotask(() => textarea?.focus())
   }
 
   const send = async () => {
-    if (isDisabled()) return
+    if (isDisabled() || savingPaste()) return
     if (emptyState()) {
       await sendText(draft())
       return
@@ -499,6 +536,10 @@ export function SolidInputBar(props: SolidInputBarProps) {
   const onKeyDown = (event: KeyboardEvent) => {
     // Composition keys belong to the input method, including Escape and candidate navigation.
     if (composing || event.isComposing || event.keyCode === 229) return
+    if (savingPaste() && event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      return
+    }
     if (event.key === 'Escape' && runtime().generating) {
       event.preventDefault()
       void cancel()
@@ -739,6 +780,7 @@ export function SolidInputBar(props: SolidInputBarProps) {
               resizeInput()
             }}
             onKeyDown={onKeyDown}
+            onPaste={onPaste}
             onCompositionStart={() => { composing = true }}
             onCompositionEnd={() => { composing = false }}
             placeholder={placeholder()}
@@ -758,7 +800,7 @@ export function SolidInputBar(props: SolidInputBarProps) {
           <LucideIcon name="Paperclip" node={Paperclip} size={16} strokeWidth={1.7} />
         </button>
         <button type="button" class="input-submit-btn"
-          disabled={isDisabled() || (!runtime().generating && !draft().trim())}
+          disabled={isDisabled() || (submitAction() !== 'stop' && savingPaste()) || (!runtime().generating && !draft().trim())}
           aria-label={action().label}
           title={action().title}
           data-action={submitAction()}

@@ -1,6 +1,6 @@
 /** @jsxImportSource solid-js */
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js'
-import { chatRowDescriptorsOf } from '../../domains/chat/chatRowPipeline.ts'
+import { createChatRowProjector } from '../../domains/chat/chatRowPipeline.ts'
 import { messageLookupsOf } from '../../domains/chat/messageLookups.ts'
 import { prepareMessagesOf } from '../../domains/chat/messagePipeline.ts'
 import type { Message } from '../../domains/chat/messageTypes.ts'
@@ -93,6 +93,7 @@ export function WorkbenchContent(props: WorkbenchContentProps) {
     return viewMessages().filter(message => messageMatchesQuery(message, searchQuery()))
   })
   const activeSearchMessageId = createMemo(() => searchMatches()[searchIndex()]?.id)
+  const chatRowDescriptorsOf = createChatRowProjector()
   const descriptors = createMemo(() => chatRowDescriptorsOf(
     renderMessages(),
     messageLookupsOf(viewMessages()),

@@ -10,6 +10,8 @@ import { normalizeCustomPresetId, pickCustomPresetTheme } from '../domains/theme
 import { INTERFACE_MODE_PRESET_BUCKET } from '../domains/theme/presets/index.ts'
 import type { PresetApplyResult } from '../domains/theme/presetBundle.ts'
 import { resolveZonePresetEntryTheme, type ChatPresetAxis, type ZonePresetEntry } from '../domains/theme/zones/index.ts'
+import { activateAgentSheet } from '../workspace-sheets/activateAgentSheet.ts'
+import type { SheetRecord } from '../contracts/sheets.ts'
 import { useWorkspaceStore } from '../domains/workspace/workspaceStore'
 import { useIdentityStore } from '../domains/identity/identityStore'
 import { useInterfaceModeStore } from '../domains/interface/interfaceModeStore.ts'
@@ -110,6 +112,33 @@ export default function Settings(props: SettingsProps) {
   // agentId）改为 sheet 状态（持久化、随 workspace 布局落盘），本组件只保留视图局部态。
   // 深链 `pylon:open-settings` 的打开/聚焦/patch 由 App 层 openOrFocusSettingsSheet 统一处理。
   const previewBodyId = createUniqueId()
+  const editTarget = createZustandSignal(useWorkspaceStore, state => {
+    let recent: SheetRecord | undefined
+    for (const sheet of state.workspaceSheets.sheets) {
+      if (sheet.kind === 'agent' && (!recent || sheet.lastFocusedAt > recent.lastFocusedAt)) recent = sheet
+    }
+    return recent
+  })
+  const [openingEditor, setOpeningEditor] = createSignal(false)
+  const toggleLayoutEditor = async () => {
+    if (useThemeStore.getState().ccEditMode) {
+      useThemeStore.getState().setCcEditMode(false)
+      return
+    }
+    const target = editTarget()
+    if (!target || openingEditor()) return
+    const focus = () => {
+      const { activeSheetId, sheets } = useWorkspaceStore.getState().workspaceSheets
+      if (activeSheetId !== props.sheet.id || props.state.section !== 'cc' || !sheets.some(sheet => sheet.id === target.id)) return
+      useThemeStore.getState().setCcEditMode(true)
+      props.ctx.focusSheet(target.id)
+    }
+    setOpeningEditor(true)
+    try {
+      if (target.agentId) await activateAgentSheet(target.agentId, target.title, focus)
+      else focus()
+    } finally { setOpeningEditor(false) }
+  }
   const activeDomain = () => props.state.domain
   const activeSection = () => props.state.section
   const activePluginPageId = () => props.state.pluginPageId ?? null
@@ -273,7 +302,7 @@ export default function Settings(props: SettingsProps) {
         return <ConfigBackupPanelSolid />
       case 'global':
         return (
-          <GlobalPresetSectionSolid isSearching={isSearching()} ctx={renderCtx()} density={density()} />
+          <GlobalPresetSectionSolid isSearching={isSearching()} ctx={renderCtx()} density={density()} onApplyZonePreset={applyLocalPreset} />
         )
       case 'sidebar':
         return (
@@ -319,16 +348,13 @@ export default function Settings(props: SettingsProps) {
             label={SETTINGS_SECTION_LABELS.cc}
             isSearching={isSearching()}
             interfaceMode={currentInterfaceMode()}
-            fields={<ZoneGroupFields zone="cc" ctx={renderCtx()} density={density()} />}
-            footer={!isSearching() ? <Group title="布局编辑">
-              <button type="button" class="ps-btn primary"
-                onClick={() => {
-                  const cur = useThemeStore.getState().ccEditMode
-                  useThemeStore.getState().setCcEditMode(!cur)
-                  if (!cur) props.ctx.closeSheet(props.sheet.id)
-                }}>{t().ccEditMode ? '退出布局编辑器' : '进入布局编辑器'}</button>
-              <div class="set-hint">位置 / 大小 / 显隐 在编辑器中拖拽调整</div>
+            header={!isSearching() ? <Group title="中控预览与布局" defaultOpen={!previewCollapsed()}>
+              <SettingsPreviewSolid zone="cc" />
+              <button type="button" class="ps-btn primary" disabled={openingEditor() || (!editTarget() && !t().ccEditMode)}
+                onClick={() => { void toggleLayoutEditor() }}>{t().ccEditMode ? '退出布局编辑器' : '进入布局编辑器'}</button>
+              <div class="set-hint">{editTarget() ? '在会话中调整位置与显隐，设置标签保留。' : '打开一个会话标签后即可编辑布局。'}</div>
             </Group> : undefined}
+            fields={<ZoneGroupFields zone="cc" ctx={renderCtx()} density={density()} />}
             onApplyZonePreset={applyLocalPreset}
             onSaveZonePresetEntry={saveZonePresetEntryFromSettings}
             onRemoveZonePresetEntry={id => useCustomPresetStore.getState().removeZonePresetEntry(id)}
@@ -421,7 +447,7 @@ export default function Settings(props: SettingsProps) {
           onNavigate={navigateToField}
           onOpenChange={setQuickSearchOpen}
         />
-        <Show when={!activePluginPageId() && (previewZone() || activeSection() === 'renderers')}>
+        <Show when={!activePluginPageId() && activeSection() !== 'cc' && (previewZone() || activeSection() === 'renderers')}>
           <div class={`settings-preview-pane${previewCollapsed() ? ' collapsed' : ''}`}>
             <div class="settings-preview-pane-head">
               <Show when={!previewCollapsed()}>

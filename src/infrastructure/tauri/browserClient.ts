@@ -16,9 +16,18 @@ export interface BrowserBounds {
 }
 
 export function createBrowserClient(transport: ClientTransport) {
+  // A singleton native BrowserManager spans successive Sheet owners. A reopened Sheet
+  // must see the state after its predecessor's close, even if that owner's start is in flight.
+  let lifecycle = Promise.resolve()
+  function changeLifecycle(command: 'browser_start' | 'browser_close', args?: unknown) {
+    const result = lifecycle.then(() => transport.invoke(command, args))
+    lifecycle = result.then(() => undefined, () => undefined)
+    return result
+  }
+
   return {
-    status: (): Promise<unknown> => transport.invoke('browser_status'),
-    start: (bounds: BrowserBounds): Promise<unknown> => transport.invoke('browser_start', { bounds }),
+    status: (): Promise<unknown> => lifecycle.then(() => transport.invoke('browser_status')),
+    start: (bounds: BrowserBounds): Promise<unknown> => changeLifecycle('browser_start', { bounds }),
     newTab: (): Promise<unknown> => transport.invoke('browser_new_tab'),
     openTab: (url: string): Promise<unknown> => transport.invoke('browser_open_tab', { url }),
     selectTab: (tabId: number): Promise<unknown> => transport.invoke('browser_select_tab', { tabId }),
@@ -40,7 +49,7 @@ export function createBrowserClient(transport: ClientTransport) {
     setZoom: (zoomPercent: number): Promise<unknown> => transport.invoke('browser_set_zoom', { zoomPercent }),
     setBounds: (bounds: BrowserBounds): Promise<unknown> => transport.invoke('browser_set_bounds', { bounds }),
     setVisible: (visible: boolean): Promise<unknown> => transport.invoke('browser_set_visible', { visible }),
-    close: (): Promise<unknown> => transport.invoke('browser_close'),
+    close: (): Promise<unknown> => changeLifecycle('browser_close'),
   }
 }
 

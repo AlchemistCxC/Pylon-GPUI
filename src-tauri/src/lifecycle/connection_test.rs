@@ -342,6 +342,7 @@ fn record_verification_voucher(
 ) {
     let composed = if compose_with_registry {
         let registry_base = inner
+            .config
             .agents
             .lock()
             .map(|agents| agents.get(agent_id).cloned())
@@ -357,6 +358,7 @@ fn record_verification_voucher(
         None => composed,
     };
     inner
+        .config
         .verified_agent_fingerprints
         .record(agent_id, &resolved.runtime_fingerprint());
 }

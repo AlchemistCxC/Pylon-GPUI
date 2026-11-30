@@ -409,8 +409,8 @@ mod tests {
     #[tokio::test]
     async fn builder_bare_defaults_match_run_construction() {
         let state = TestStateBuilder::bare().build();
-        assert_eq!(&*state.active_agent.lock().unwrap(), "ghost-agent");
-        assert!(state.agents.lock().unwrap().is_empty());
+        assert_eq!(&*state.config.active_agent.lock().unwrap(), "ghost-agent");
+        assert!(state.config.agents.lock().unwrap().is_empty());
         assert!(state.runtimes.all().is_empty());
         assert_eq!(&*state.approval.mode().lock().unwrap(), "default");
         assert!(state.mcp.current_servers().unwrap().is_empty());
@@ -433,10 +433,10 @@ mod tests {
             .with_gateway(gateway.clone())
             .with_approval_mode("auto")
             .build();
-        assert_eq!(&*state.active_agent.lock().unwrap(), "peri");
+        assert_eq!(&*state.config.active_agent.lock().unwrap(), "peri");
         assert_eq!(&*state.approval.mode().lock().unwrap(), "auto");
         assert!(Arc::ptr_eq(&state.gateway, &gateway));
-        assert!(state.agents.lock().unwrap().contains_key("peri"));
+        assert!(state.config.agents.lock().unwrap().contains_key("peri"));
         assert!(Arc::ptr_eq(&state.runtimes.get("peri").unwrap(), &runtime));
         assert_eq!(
             state
@@ -467,8 +467,8 @@ mod tests {
             PrismClient::unavailable("test".to_string()),
         )
         .await;
-        assert_eq!(&*state.active_agent.lock().unwrap(), "fake-acp");
-        assert!(state.agents.lock().unwrap().contains_key("fake-acp"));
+        assert_eq!(&*state.config.active_agent.lock().unwrap(), "fake-acp");
+        assert!(state.config.agents.lock().unwrap().contains_key("fake-acp"));
         assert!(Arc::ptr_eq(&state.gateway, &gateway));
         let runtime = state.runtimes.get("fake-acp").expect("runtime 必须注册");
         // #451 起占位构造即 stopped，is_crashed()（= crashed && !stopped）恒
@@ -488,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn build_app_state_single_construction_point_defaults() {
         let state = TestStateBuilder::bare().build();
-        assert_eq!(&*state.active_agent.lock().unwrap(), "ghost-agent");
+        assert_eq!(&*state.config.active_agent.lock().unwrap(), "ghost-agent");
         assert_eq!(&*state.approval.mode().lock().unwrap(), "default");
         assert!(state.mcp.current_servers().unwrap().is_empty());
         assert!(state.event_service.lock().unwrap().is_none());

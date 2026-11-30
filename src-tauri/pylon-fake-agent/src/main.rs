@@ -891,6 +891,33 @@ impl FakeAgent {
                         };
                         Self::write_frame(out, &response);
                     }
+                    "session/prompt" => {
+                        // Only the fresh child may receive prediction prompts.
+                        if params["sessionId"]
+                            != config.session_id.as_deref().unwrap_or("remote-child")
+                        {
+                            Self::write_frame(
+                                out,
+                                &Self::response(
+                                    &id,
+                                    None,
+                                    Some(json!({"code": -32602, "message": "expected fork child"})),
+                                ),
+                            );
+                        } else {
+                            for text in ["Next ", "question?"] {
+                                Self::write_frame(
+                                    out,
+                                    &json!({"jsonrpc":"2.0", "method":"session/update",
+                                    "params":{"sessionId":params["sessionId"],"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}),
+                                );
+                            }
+                            Self::write_frame(
+                                out,
+                                &Self::response(&id, Some(json!({"stopReason":"end_turn"})), None),
+                            );
+                        }
+                    }
                     // 其余方法沿用旧脚本的 parent 回显（load 等路径原样）。
                     _ => {
                         Self::write_frame(

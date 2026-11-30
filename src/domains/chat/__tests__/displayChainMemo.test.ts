@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildChatRowDescriptors, chatRowDescriptorsOf } from '../chatRowPipeline.ts'
+import { buildChatRowDescriptors, createChatRowProjector } from '../chatRowPipeline.ts'
 import { messageLookupsOf } from '../messageLookups.ts'
 import { prepareMessagesOf } from '../messagePipeline.ts'
 import type { Message } from '../messageTypes.ts'
@@ -35,6 +35,7 @@ describe('#441-A 显示链单槽引用门', () => {
   })
 
   it('chatRowDescriptorsOf：三元组引用全等才命中；任一成员换代即重算', () => {
+    const chatRowDescriptorsOf = createChatRowProjector()
     const messages = [message('a', '第一'), message('b', '第二')]
     const prepared = prepareMessagesOf(messages)
     const lookups = messageLookupsOf(messages)
@@ -46,6 +47,7 @@ describe('#441-A 显示链单槽引用门', () => {
   })
 
   it('reuseMessageListItems：稳态「输出喂回」命中；未变行保持 item 引用（P57 S2-R3）', () => {
+    const chatRowDescriptorsOf = createChatRowProjector()
     const messages = [message('a', '第一'), message('b', '第二')]
     const descriptors = chatRowDescriptorsOf(prepareMessagesOf(messages), messageLookupsOf(messages), undefined)
     const initial = reuseMessageListItems([], descriptors)
@@ -73,6 +75,7 @@ describe('#441-A 显示链单槽引用门', () => {
   })
 
   it('#441-B 前缀增量：尾行变更时前缀 descriptor 对象原样沿用，失配段重建', () => {
+    const chatRowDescriptorsOf = createChatRowProjector()
     const messages = [message('a', '第一'), message('b', '第二'), message('c', '第三')]
     const first = chatRowDescriptorsOf(prepareMessagesOf(messages), messageLookupsOf(messages), undefined)
     const grown = [...messages.slice(0, 2), message('c', '第三续')]
@@ -100,6 +103,7 @@ describe('#441-A 显示链单槽引用门', () => {
   })
 
   it('#441-B groupEnd 取后继：尾部缩短时旧尾行重建为组尾，前段引用稳定', () => {
+    const chatRowDescriptorsOf = createChatRowProjector()
     const messages = [message('a', '第一'), message('b', '第二'), message('c', '第三')]
     const first = chatRowDescriptorsOf(prepareMessagesOf(messages), messageLookupsOf(messages), undefined)
     expect(first.map(d => [d.groupStart, d.groupEnd])).toEqual([[true, false], [false, false], [false, true]])
@@ -117,6 +121,7 @@ describe('#441-A 显示链单槽引用门', () => {
   })
 
   it('#441-B 安全阀：lookups 非空（legacy 工具行）回退全量构建', () => {
+    const chatRowDescriptorsOf = createChatRowProjector()
     const base = [message('a', '第一')]
     const firstLookups = messageLookupsOf(base)
     const first = chatRowDescriptorsOf(prepareMessagesOf(base), firstLookups, undefined)

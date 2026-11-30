@@ -585,6 +585,7 @@ impl TestHarness {
         let def = crate::test_utils::fake_acp_agent(name, args);
         self.app
             .state::<crate::AppState>()
+            .config
             .agents
             .lock()
             .expect("agents lock")
@@ -595,7 +596,7 @@ impl TestHarness {
     /// provider-scoped 适配器； peri/hermes 已由 install_process_registrations 注册）。
     pub fn set_active_agent_provider(&self, name: &str, provider: &str) {
         let state = self.app.state::<crate::AppState>();
-        let mut agents = state.agents.lock().expect("agents lock");
+        let mut agents = state.config.agents.lock().expect("agents lock");
         if let Some(def) = agents.get_mut(name) {
             def.provider = Some(provider.to_string());
         }

@@ -19,6 +19,9 @@ import {
   type GlobalPreset,
 } from '../domains/theme/presets/index.ts'
 import { BUILTIN_PRESENTATION_PROFILES } from '../plugins/core/renderer/builtinPresentationProfiles.ts'
+import { resetThemeForActiveInterfaceMode } from '../application/transactions/activateInterfaceMode.ts'
+import { planModeDefaultForInterfaceMode } from '../domains/theme/zones/modeLandingPlan.ts'
+import '../plugin-runtime/testing/productPluginTestBootstrap.ts'
 import { applyGlobalPreset } from '../application/transactions/applyGlobalPreset.ts'
 import {
   DEFAULT_CC_LAYOUT,
@@ -428,11 +431,11 @@ describe('B6 重置路径记名（取值用引用、记名用空串）', () => {
     for (const zone of PRESET_ZONES) expect(named.appliedPreset?.[zone], `${zone}.appliedPreset`).toBe(preset.name)
   })
 
-  it('store.resetTheme：5 区基准留空 + 值确实取自当前模式的默认预设', () => {
+  it('模式重置：5 区基准留空 + 值确实取自当前模式的默认预设', () => {
     for (const mode of ['modern-gui', 'terminal-like'] as const) {
       resetStores()
       useInterfaceModeStore.setState({ interfaceMode: mode })
-      useThemeStore.getState().resetTheme()
+      expect(resetThemeForActiveInterfaceMode()).toBe(true)
 
       for (const zone of PRESET_ZONES) {
         expect(useThemeStore.getState().appliedPreset[zone], `${mode}/${zone}`).toBe('')
@@ -440,22 +443,17 @@ describe('B6 重置路径记名（取值用引用、记名用空串）', () => {
       }
 
       // 值与「只留空标记」不同：确实取了当前模式默认预设的值
-      const preset = DEFAULT_PRESETS[mode === 'modern-gui' ? 'gui' : 'terminal']
-      const diffKey = THEME_PRESET_KEYS.find(
-        key => effectivePresetTheme(preset)[key] !== undefined && effectivePresetTheme(preset)[key] !== defaultOf(key),
-      )!
-      expect(
-        (useThemeStore.getState() as unknown as Record<string, unknown>)[diffKey],
-        `${mode}/${diffKey} 应等于默认预设的值`,
-      ).toBe(effectivePresetTheme(preset)[diffKey])
+      const defaults = planModeDefaultForInterfaceMode(mode)!.theme
+      const diffKey = THEME_PRESET_KEYS.find(key => defaults[key] !== defaultOf(key))!
+      expect(useThemeStore.getState()[diffKey]).toEqual(defaults[diffKey])
     }
   })
 
-  it('store.resetTheme：不亮兜底 chip（按默认预设名记名就会亮出「未知预设」）', () => {
+  it('模式重置：不亮兜底 chip（按默认预设名记名就会亮出「未知预设」）', () => {
     for (const mode of ['modern-gui', 'terminal-like'] as const) {
       resetStores()
       useInterfaceModeStore.setState({ interfaceMode: mode })
-      useThemeStore.getState().resetTheme()
+      expect(resetThemeForActiveInterfaceMode()).toBe(true)
 
       const status = deriveGlobalStatus(useThemeStore.getState())
       // 先断言 chip：这条才是「按默认预设名记名」的直接症状

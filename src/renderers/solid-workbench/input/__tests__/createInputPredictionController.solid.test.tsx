@@ -13,6 +13,8 @@ import { projectWorkbench } from '../../../../domains/workbench/workbenchProject
 import { createPreviewWorkbenchRuntime } from '../../../../domains/workbench/workbenchRuntime.ts'
 import { createWorkbenchDocument } from '../../../../domains/workbench/workbenchProjector.ts'
 import type { InputPredictionProvider } from '../../../../infrastructure/prediction/inputPredictionProvider.ts'
+import { DEFAULT_INPUT_PREDICTION_SETTINGS } from '../../../../domains/inputPrediction/inputPredictionSettings.ts'
+import { updateCachedInputPredictionSettings } from '../../../../domains/inputPrediction/inputPredictionSettingsCache.ts'
 
 /** 文档按 provider source 建键——与真实宿主一致（`binding.source`）。 */
 function predictionDocument(source: string, event: WorkbenchEventEnvelope['event']) {
@@ -157,6 +159,50 @@ describe('createInputPredictionController · native 源（#394）', () => {
 })
 
 describe('createInputPredictionController · llm 源 + 调度接线', () => {
+  it('切换来源立即生效，standalone 显示独立建议，off 隐藏预测并阻止请求', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const provider = { predict: vi.fn(async () => '独立模型建议') }
+    const harness = mountController({ provider })
+    harness.runtime.replaceDocument(
+      predictionDocument('session-a', { type: 'assist.prediction', placeholder: '原生建议', actions: [] }),
+      { ownerKey: 'owner-a' },
+    )
+    try {
+      expect(harness.controller.prediction()?.source).toBe('native')
+      await vi.advanceTimersByTimeAsync(500)
+      expect(provider.predict).not.toHaveBeenCalled()
+      updateCachedInputPredictionSettings({ ...DEFAULT_INPUT_PREDICTION_SETTINGS, mode: 'standalone' })
+      await vi.advanceTimersByTimeAsync(500)
+      expect(harness.controller.prediction()).toEqual({ text: '独立模型建议', source: 'llm' })
+      updateCachedInputPredictionSettings({ ...DEFAULT_INPUT_PREDICTION_SETTINGS, mode: 'off' })
+      expect(harness.controller.prediction()).toBeNull()
+      await vi.advanceTimersByTimeAsync(500)
+      expect(provider.predict).toHaveBeenCalledTimes(1)
+    } finally {
+      harness.dispose()
+      updateCachedInputPredictionSettings(null)
+    }
+  })
+
+  it('后台工作表不请求预测，失焦会取消进行中的请求', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const [active, setActive] = createSignal(false)
+    let finish!: (value: string) => void
+    const pending = new Promise<string>(resolve => { finish = resolve })
+    const predict = vi.fn<InputPredictionProvider['predict']>(() => pending)
+    const harness = mountController({ active, provider: { predict } })
+    await vi.advanceTimersByTimeAsync(500)
+    expect(predict).not.toHaveBeenCalled()
+    setActive(true)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(predict).toHaveBeenCalledTimes(1)
+    setActive(false)
+    expect(predict.mock.calls[0]![0].signal.aborted).toBe(true)
+    finish('迟到')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.controller.prediction()).toBeNull()
+    harness.dispose()
+  })
   it('空草稿低频请求 provider，结果经去抖落地（source=llm），拒绝按 llm 键收敛', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const provider: InputPredictionProvider = { predict: vi.fn(async () => '模型建议继续') }

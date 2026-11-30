@@ -110,8 +110,8 @@ pub(crate) fn stored_agent_activation(
     state: &AppState,
     agent_id: &str,
 ) -> Option<AgentConfigActivationState> {
-    let agent = state.agents.lock().ok()?.get(agent_id)?.clone();
-    let active = state.active_agent.lock().ok()?.as_str() == agent_id;
+    let agent = state.config.agents.lock().ok()?.get(agent_id)?.clone();
+    let active = state.config.active_agent.lock().ok()?.as_str() == agent_id;
     let runtime = state.runtimes.get(agent_id);
     let runtime_state = runtime
         .as_ref()

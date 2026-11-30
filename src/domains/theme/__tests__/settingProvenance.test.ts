@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 // D-trace：设置项写入溯源——漏斗挂钩与贡献者区分。
 import { beforeEach, describe, expect, it } from 'vitest'
+import { resetThemeForActiveInterfaceMode } from '../../../application/transactions/activateInterfaceMode.ts'
+import '../../../plugin-runtime/testing/productPluginTestBootstrap.ts'
 import { useThemeStore } from '../themeStore.ts'
 import { resetStores } from '../../../test/resetStores.ts'
 import {
@@ -33,7 +35,7 @@ describe('setting provenance ledger', () => {
     expect(lastSettingWriter('chatFontSize')?.source).toBe('zone-reset')
 
     useThemeStore.getState().setZoneField('chat', { chatFontSize: 18 })
-    useThemeStore.getState().resetTheme()
+    expect(resetThemeForActiveInterfaceMode()).toBe(true)
     expect(lastSettingWriter('chatFontSize')?.source).toBe('theme-reset')
   })
 

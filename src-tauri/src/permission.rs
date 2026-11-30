@@ -467,7 +467,7 @@ pub(crate) async fn respond_interaction(
 /// #463 后端 C-1：内存写与落盘全程持 `approval_mode_write_lock`——并发 set
 /// （GUI 与 CLI 桥同进程）串行化，磁盘必为最后一次 set（tokio Mutex 公平取锁，
 /// 临界区内无基于旧值的读改写，故锁序即生效序）。
-// approval_mode_write_lock 跨 await：串行「内存写→落盘」全窗口，防写完成序可逆（与 config_write_lock 同型）
+// approval_mode_write_lock 跨 await：串行「内存写→落盘」全窗口，防写完成序可逆（与 config.write_lock 同型）
 #[tauri::command]
 pub(crate) async fn set_approval_mode(
     state: tauri::State<'_, AppState>,
@@ -614,6 +614,7 @@ pub(crate) async fn interaction_list(
     for (agent_id, runtime) in state.runtimes.iter() {
         let provider = {
             let agents = state
+                .config
                 .agents
                 .lock()
                 .map_err(|e| PylonError::Protocol(format!("agents lock poisoned: {e}")))?;

@@ -24,7 +24,7 @@
 
 ## 决定
 
-1. **A · 写序锁域化**：`McpDomain`（write_lock + persist_order + runtime/wire 双槽；miss 重算与 commit 共享单一 slots 锁——#703 竞态结构性不可表达）、`ApprovalModeDomain`（mode + persisted + write_lock）、`PetDomain`（state + write_lock）三域落位；AppState 顶层平铺字段 9→3。config_write_lock 留守（理由如上）。
+1. **A · 写序锁域化**：`McpDomain`（write_lock + persist_order + runtime/wire 双槽；miss 重算与 commit 共享单一 slots 锁——#703 竞态结构性不可表达）、`ApprovalModeDomain`（mode + persisted + write_lock）、`PetDomain`（state + write_lock）三域落位；AppState 顶层平铺字段 9→3。该次决策暂留 config_write_lock。2026-11-30 的复议已将它收进 AgentConfigDomain，见文末。
 2. **B · session 散点锁收敛**：prompt 管线的映射触碰/回合推进/注入轮次读/liveness 读/槽位预检收敛进 `session/store.rs`（`touch_for_prompt`/`begin_turn_state`/`inject_round`/`last_activity`/`slot_headroom`）；`begin_turn_state` 合并 R33b 推进与 #352 cancel 清除并 **fail-closed**（#706），cancel 清除点前移至出站发送前（prompt_gate 串行化保证可观察行为等价）。
 3. **C · turn 账本宿主单点门**：宿主对账本的写路径与跨域读收口 `session/prompt/ledger.rs`（`begin_turn`/`settle_active_for_session_defensively`/`note_session_activity`/`drop_generation`/`turn_in_flight`），`AgentRuntime.turn_ledger` 字段 pub → pub(crate)；prompt 等待循环 cancel 闭包与映射复用→prepare_prompt 增加代际自校验（#702）。
 
@@ -41,3 +41,7 @@
 - 账本门：`src-tauri/src/session/prompt/ledger.rs`（门函数集）、`src/dispatcher/mod.rs`、`src/session/expiry.rs`、`src/session/prompt/{wait,ingest}.rs`、`src/runtime.rs`（字段收窄）。
 - 代际门：`src/session/prompt/wait.rs`（`cancel_targets_snapshot_generation` + 映射 generation 复核）、`src/session/create/mod.rs`（SessionMapping.generation）。
 - 测试：#703 并发交错（mcp_domain_tests）、#704 spill 清点（inbound.rs）、#705 4 键序列化（error.rs）、#706 中毒恢复/幽灵拒绝（lib.rs）、门 roundtrip（prompt/tests.rs）。
+
+## 2026-11-30 修订 · 配置域
+
+仓库主在 #707 收尾时决定「本轮把 config 写序锁也收进域对象」，取代上文 A 对 config 的例外。AppState 与生命周期句柄共享 AgentConfigDomain。命令模块私有的写序锁覆盖两个写盘事务；域内同时持有 agent 注册表、当前 agent 及候选验证凭证。dispatcher 仍可单独克隆注册表句柄。跨进程配置租约与修订号检查沿用原有实现。初始化同时访问当前 agent 与注册表时统一先锁当前 agent，和保存前检查及会话读端相同。证据见 lifecycle/config_cmds.rs 与配置保存、初始化和候选验证测试。

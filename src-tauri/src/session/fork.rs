@@ -295,6 +295,7 @@ mod tests {
     async fn fork_runtime(
         name: &str,
         fail: bool,
+        trace: Option<&str>,
     ) -> (std::sync::Arc<AgentRuntime>, crate::agent_config::AgentDef) {
         // 场景 `fork` 复刻原 FORK_SCRIPT 的 wire：initialize 宣告 fork+loadSession、
         // session/fork 回 child id 与未知扩展字段、其余方法回 parent id；
@@ -302,6 +303,9 @@ mod tests {
         let mut args = vec!["--scenario", "fork"];
         if fail {
             args.extend(["--outcome", "error"]);
+        }
+        if let Some(path) = trace {
+            args.extend(["--trace-file", path, "--trace-mode", "all"]);
         }
         let agent = crate::test_utils::fake_acp_agent(name, &args);
         let runtime = AgentRuntime::new_disconnected();
@@ -333,7 +337,7 @@ mod tests {
     /// 未知扩展字段不破坏 sessionId 提取（raw 原文随事件回传）。
     #[tokio::test]
     async fn fork_session_slot_sends_raw_rpc_and_creates_child_with_link() {
-        let (runtime, agent) = fork_runtime("fork-ok", false).await;
+        let (runtime, agent) = fork_runtime("fork-ok", false, None).await;
         seed_parent(&runtime, "local:parent");
         let state = crate::test_utils::TestStateBuilder::bare()
             .with_active_agent("fork-ok")
@@ -372,10 +376,52 @@ mod tests {
         assert_eq!(record.child_peri_id, "remote-child");
     }
 
+    #[tokio::test]
+    async fn fork_prediction_collects_child_chunks_without_binding_a_child_slot() {
+        let trace = crate::test_utils::unique_temp("fork-prediction.jsonl");
+        let (runtime, agent) = fork_runtime("prediction", false, trace.to_str()).await;
+        seed_parent(&runtime, "local:parent");
+        let state = crate::test_utils::TestStateBuilder::bare()
+            .with_active_agent("prediction")
+            .with_agent(agent)
+            .with_runtime("prediction", runtime.clone())
+            .build();
+        let prediction = super::super::prediction::predict(
+            &state,
+            &runtime,
+            "local:parent",
+            "test-1",
+            "Predict the user's next message",
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prediction.as_deref(), Some("Next question?"));
+        let requests: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let targets = |method: &str| -> Vec<&str> {
+            requests
+                .iter()
+                .filter(|frame| frame["method"] == method)
+                .map(|frame| frame["params"]["sessionId"].as_str().unwrap())
+                .collect()
+        };
+        assert_eq!(targets("session/fork"), ["remote-parent"]);
+        assert_eq!(targets("session/prompt"), ["remote-child"]);
+        let _ = std::fs::remove_file(trace);
+        let sessions = runtime.sessions.lock().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions["local:parent"].peri_id, "remote-parent");
+        assert!(runtime.fork_links.lock().unwrap().is_empty());
+    }
+
     /// AC8 回滚：RPC 失败 ⇒ 稳定错误、无 child 槽位、无 fork 关系、parent 原样。
     #[tokio::test]
     async fn fork_failure_rolls_back_without_child_slot_or_link() {
-        let (runtime, agent) = fork_runtime("fork-fail", true).await;
+        let (runtime, agent) = fork_runtime("fork-fail", true, None).await;
         seed_parent(&runtime, "local:parent");
         let state = crate::test_utils::TestStateBuilder::bare()
             .with_active_agent("fork-fail")

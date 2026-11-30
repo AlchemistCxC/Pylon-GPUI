@@ -308,7 +308,7 @@ export function mergeWorkbenchRuntimeSnapshot(
   const document = input.document ?? previous.document
   // #204③→#487：legacy `messages` 派生链已退役（生产零写入者，预览面 document 化）。
   // 这里只剩 document → 运行时字段的推导（活性/相位/状态/错误等显示证据）。
-  const projected = document ? documentDerivedFields(document) : {}
+  const projected = document ? documentDerivedFields(document, previous.document) : {}
   const preserved = input.preserveGeneration ? preserveActiveGeneration(previous, projected, document) : projected
   // #213 活性权威：会话层已用回合时钟表态时，文档派生的 `generating` 一律让位——
   // 重放出的 `running` 尾行只是"没见到终态"的证据，不是"本进程在跑"的证据。
@@ -567,32 +567,22 @@ function freezeJsonValue(value: JsonValue): JsonValue {
   return value
 }
 
-// #487：legacy 快照派生链（messages 投影、两枚 WeakMap memo、documentFromLegacy）
-// 随 `WorkbenchRuntimeSnapshot.messages` 字段退役。保留的只有 document → 运行时字段
-// 推导：running 行记账（generating/phase/thinkingStart 的 document 侧证据）、会话
-// 状态/模型/模式与错误行——页脚与状态条的显示证据来源。缓存仍按推导消费的引用键
-// 命中（freezeDocument 的 P57 S2-R1b 引用稳定契约使「同引用」成为 live 稳态），
-// 避免每次 publish 重复整段扫描。
-let documentFieldsMemo: {
-  readonly messages: WorkbenchDocument['messages']
-  readonly activities: WorkbenchDocument['activities']
-  readonly diagnostics: WorkbenchDocument['diagnostics']
-  readonly sessionStatus: WorkbenchDocument['session']['status']
-  readonly sessionModel: WorkbenchDocument['session']['model']
-  readonly sessionMode: WorkbenchDocument['session']['mode']
-  readonly value: Partial<WorkbenchRuntimeSnapshot>
-} | undefined
+// Key by the document lifetime so the last closed session can be collected.
+// A metadata-only replacement can also reuse its predecessor's derived fields.
+const derivedFieldsByDocument = new WeakMap<WorkbenchDocument, Partial<WorkbenchRuntimeSnapshot>>()
 
-function documentDerivedFields(document: WorkbenchDocument): Partial<WorkbenchRuntimeSnapshot> {
-  const memo = documentFieldsMemo
-  if (memo !== undefined
-    && memo.messages === document.messages
-    && memo.activities === document.activities
-    && memo.diagnostics === document.diagnostics
-    && memo.sessionStatus === document.session.status
-    && memo.sessionModel === document.session.model
-    && memo.sessionMode === document.session.mode) {
-    return memo.value
+function documentDerivedFields(document: WorkbenchDocument, previous?: WorkbenchDocument): Partial<WorkbenchRuntimeSnapshot> {
+  const cached = derivedFieldsByDocument.get(document)
+  if (cached) return cached
+  if (previous && previous.messages === document.messages
+    && previous.activities === document.activities && previous.diagnostics === document.diagnostics
+    && previous.session.status === document.session.status && previous.session.model === document.session.model
+    && previous.session.mode === document.session.mode) {
+    const previousFields = derivedFieldsByDocument.get(previous)
+    if (previousFields) {
+      derivedFieldsByDocument.set(document, previousFields)
+      return previousFields
+    }
   }
   // 单趟扫描 running 行记账（首/尾 running 与在途 reasoning 行）。
   let firstRunning: WorkbenchMessage | undefined
@@ -658,15 +648,7 @@ function documentDerivedFields(document: WorkbenchDocument): Partial<WorkbenchRu
     thinkingStart: timestampOf(runningReasoning?.time),
     error,
   }
-  documentFieldsMemo = {
-    messages: document.messages,
-    activities: document.activities,
-    diagnostics: document.diagnostics,
-    sessionStatus: document.session.status,
-    sessionModel: document.session.model,
-    sessionMode: document.session.mode,
-    value,
-  }
+  derivedFieldsByDocument.set(document, value)
   return value
 }
 

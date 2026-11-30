@@ -184,6 +184,33 @@ describe('normalizeStartupDiagnostics', () => {
 })
 
 describe('browserClient', () => {
+  it('orders close and a reopening status after an unfinished start, including a failed start', async () => {
+    for (const fail of [false, true]) {
+      let finish!: () => void
+      const waitForStart = new Promise<void>(resolve => { finish = resolve })
+      const invoke = new FakeInvoke().registerMany({
+        browser_start: async () => {
+          await waitForStart
+          if (fail) throw new Error('native start failed')
+        },
+        browser_close: () => undefined,
+        browser_status: () => ({ phase: 'idle' }),
+      })
+      const client = createBrowserClient(invoke)
+      const started = client.start({ x: 0, y: 0, width: 100, height: 100 })
+      const closed = client.close()
+      const remounted = client.status()
+      await Promise.resolve()
+      expect(invoke.calls.map(call => call.cmd)).toEqual(['browser_start'])
+      finish()
+      if (fail) await expect(started).rejects.toThrow('native start failed')
+      else await started
+      await closed
+      await expect(remounted).resolves.toEqual({ phase: 'idle' })
+      expect(invoke.calls.map(call => call.cmd)).toEqual(['browser_start', 'browser_close', 'browser_status'])
+    }
+  })
+
   it('browser commands use the Rust command argument contract', async () => {
     const invoke = new FakeInvoke()
     invoke.register('browser_new_tab', () => null)

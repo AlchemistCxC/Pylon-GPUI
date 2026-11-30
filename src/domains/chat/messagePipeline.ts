@@ -5,19 +5,19 @@ export function prepareMessages(messages: readonly Message[]): RenderMessage[] {
 }
 
 /**
- * #441-A：`prepareMessages` 的单槽引用门。输入数组引用未变 ⇒ 输出引用原样复用——
+ * #441-A：`prepareMessages` 的弱键缓存。输入数组引用未变 ⇒ 输出引用原样复用——
  * tool/usage 等不改 messages 引用的发布（`reduceTool` 只换 activities/timeline）不再
  * 每拍重映射整表。安全性：纯函数 + 输入是快照冻结数组（#204③ COW 纪律），引用相等
  * 则输出必等；宿主若就地变异数组，破坏的是整个 memo 化栈的既有前提（freezeItems
  * 指针短路、toRenderMessage WeakMap），不是本门新增的。
  */
-let prepareMemo: { readonly source: readonly Message[], readonly out: readonly RenderMessage[] } | undefined
+const prepareMemo = new WeakMap<readonly Message[], readonly RenderMessage[]>()
 
 export function prepareMessagesOf(messages: readonly Message[]): readonly RenderMessage[] {
-  const memo = prepareMemo
-  if (memo !== undefined && memo.source === messages) return memo.out
+  const cached = prepareMemo.get(messages)
+  if (cached !== undefined) return cached
   const out = prepareMessages(messages)
-  prepareMemo = { source: messages, out }
+  prepareMemo.set(messages, out)
   return out
 }
 

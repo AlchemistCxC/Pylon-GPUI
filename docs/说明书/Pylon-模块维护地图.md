@@ -67,7 +67,7 @@ flowchart LR
 
 四个名字都带「呈现」味的域，边界按「管什么状态」切分：
 
-- **presentation**——用户对**呈现档案**的偏好（选哪套 presentation profile，单一持久化 store；#515 批0 起 zustand 已退役、内核为 solid-js/store）。消费者是设置页、agent-workbench 宿主与 core/renderer 的偏好读取。
+- **presentation**——持久化当前样式身份 `activeProfileId` 和每个模式的 Renderer Suite 偏好。模式事务根据默认单的消息流样式更新身份，工作台据此读取档案材料与身份样式。
 - **appearance**——**外观运行时**的组合与派生（cc 布局、spinner 资产/动词、由 ThemeSettings 派生的外观状态、侧栏模块偏好与 settings chrome store）。它不存「偏好选了什么」之外的语义，视觉结果的组装在这里。
 - **rendererContent**——**内容 → 渲染语义**的归一契约层：各内容族 render kind catalog（text/tool/session/execution/interaction，kind 是内容契约、不等同 renderer 实现，A07）+ 内容呈现纯函数（file/reasoning 呈现、媒体源解析）+ 对统一 Renderer Registry 的产品查询门面。它不做 UI，也不持有偏好。
 - **interface**——**界面布局模式**的偏好与状态（interface mode，单一持久化 store；#515 批0 起 zustand 已退役、内核为 solid-js/store），跨 workspace-sheets / settings / shell 消费。

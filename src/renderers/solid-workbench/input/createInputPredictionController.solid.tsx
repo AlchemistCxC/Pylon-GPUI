@@ -14,7 +14,7 @@ import { assistPredictionInstanceKey, assistPredictionText } from '../../../doma
 import type { WorkbenchRuntimeSnapshot } from '../../../domains/workbench/workbenchRuntime.ts'
 import { findHistoryCompletion, mergeHistory, type PredictionCandidate } from '../../../infrastructure/prediction/inputPredictionState.ts'
 import { createPredictionScheduler, type InputPredictionProvider, type PredictionScheduler } from '../../../infrastructure/prediction/inputPredictionProvider.ts'
-import { cachedInputPredictionSettings } from '../../../domains/inputPrediction/inputPredictionSettingsCache.ts'
+import { cachedInputPredictionSettings, subscribeInputPredictionSettings } from '../../../domains/inputPrediction/inputPredictionSettingsCache.ts'
 
 /** 拒绝键：history 源按「草稿+文本」建键（同前缀不同历史条目互不误伤）。 */
 export function historyDismissKey(draft: string, text: string): string {
@@ -39,6 +39,8 @@ export interface InputPredictionPorts {
   hasAttachments(): boolean
   /** 命令面板开着时仲裁退场（预测与补全面板互斥）。 */
   hasActiveSuggestions(): boolean
+  /** Paused, background and replay sheets do not start speculative requests. */
+  active?(): boolean
   /** #394：已消费的原生预测实例键（per-session，sessionUi 承载）。 */
   consumed(): string
   /** 消费原生预测实例（接受/拒绝都写）。 */
@@ -60,9 +62,14 @@ export interface InputPredictionController {
 export function createInputPredictionController(ports: InputPredictionPorts): InputPredictionController {
   const [dismissedPrediction, setDismissedPrediction] = createSignal<string | null>(null)
   const [providerPrediction, setProviderPrediction] = createSignal<string | null>(null)
-  const predictionScheduler: PredictionScheduler | null = ports.provider
-    ? createPredictionScheduler(ports.provider)
-    : null
+  const [settings, setSettings] = createSignal(cachedInputPredictionSettings())
+  const unsubscribe = subscribeInputPredictionSettings(() => setSettings(cachedInputPredictionSettings()))
+  const predictionScheduler = createMemo<PredictionScheduler | null>(() => {
+    if (!ports.provider || settings().mode === 'off') return null
+    const scheduler = createPredictionScheduler(ports.provider)
+    onCleanup(() => scheduler.dispose())
+    return scheduler
+  })
 
   /** #395：文档按 **provider source** 建键（`WorkbenchDocument.sessionId` 即 source），而
    *  `sessionId()` 是身份域的 `Session.id`——判「这份文档是不是本会话的」必须用 source 比。
@@ -73,24 +80,28 @@ export function createInputPredictionController(ports: InputPredictionPorts): In
     const source = ports.sessionSource()
     return source === null || document.sessionId === source ? document : undefined
   })
+  const sessionMessages = createMemo(() => sessionDocument()?.messages)
+  const generating = createMemo(() => ports.runtime().generating)
+  const generation = createMemo(() => ports.runtime().generation)
   const durableHistory = createMemo(() => {
-    const document = sessionDocument()
-    if (!document) return [] as readonly string[]
-    return document.messages
+    const messages = sessionMessages()
+    if (!messages) return [] as readonly string[]
+    return messages
       .filter(message => message.role === 'user')
       .map(message => message.content)
       .filter((value): value is string => typeof value === 'string')
   })
-  const durableMessages = createMemo(() => {
-    const document = sessionDocument()
-    if (!document) return [] as readonly { role: 'user' | 'assistant'; content: string }[]
-    return document.messages
+  const durableMessages = () => {
+    const messages = sessionMessages()
+    if (!messages) return []
+    return messages
       .filter(message => (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string')
       .map(message => ({ role: message.role as 'user' | 'assistant', content: message.content as string }))
-  })
+  }
   /** #394：Agent 推送的原生预测（一次性实例）。空文本帧不算预测——Peri 用 `prediction_ready`
    *  的 `set_title` 动作发会话标题，此前那类帧被渲成一张无字空卡。已消费的实例不再呈现。 */
   const nativePrediction = createMemo(() => {
+    if (settings().mode === 'off' || settings().mode === 'standalone') return null
     const prediction = sessionDocument()?.assist.prediction
     const text = assistPredictionText(prediction)
     if (!text) return null
@@ -100,7 +111,7 @@ export function createInputPredictionController(ports: InputPredictionPorts): In
   })
   const prediction = createMemo<PredictionCandidate | null>(() => {
     const value = ports.draft()
-    if (ports.hasActiveSuggestions() || ports.runtime().generating || ports.hasAttachments()) return null
+    if (settings().mode === 'off' || ports.hasActiveSuggestions() || ports.runtime().generating || ports.hasAttachments()) return null
     const historyCompletion = findHistoryCompletion(value, mergeHistory(durableHistory(), ports.history()))
     if (historyCompletion) {
       const key = historyDismissKey(value, historyCompletion)
@@ -116,8 +127,6 @@ export function createInputPredictionController(ports: InputPredictionPorts): In
         : null
     }
     if (value) return null
-    const predictionMode = cachedInputPredictionSettings().mode
-    if (predictionMode === 'off' || predictionMode === 'standalone') return null
     const valueFromProvider = providerPrediction()
     if (!valueFromProvider) return null
     const key = llmDismissKey(valueFromProvider)
@@ -133,30 +142,33 @@ export function createInputPredictionController(ports: InputPredictionPorts): In
     ports.consume(native.key)
   })
   createEffect(() => {
-    const scheduler = predictionScheduler
+    const scheduler = predictionScheduler()
     const id = ports.sessionId()
     const value = ports.draft()
-    const generating = ports.runtime().generating
     const hasCommands = ports.hasActiveSuggestions()
     const hasAttachments = ports.hasAttachments()
     // #394：原生预测在场时不再发本地请求（原生优先；`standalone` 模式表「强制本地」，故排除）。
-    const nativeActive = nativePrediction() !== null && cachedInputPredictionSettings().mode !== 'standalone'
-    if (!scheduler || !id || value || generating || hasCommands || hasAttachments || nativeActive) {
+    const nativeActive = nativePrediction() !== null
+    if (!scheduler || !id || ports.active?.() === false || value || generating() || hasCommands || hasAttachments || nativeActive
+      || (ports.sessionSource() && !sessionMessages()?.length)) {
       scheduler?.cancel()
       setProviderPrediction(null)
       return
     }
-    const generation = ports.runtime().generation
+    const requestedGeneration = generation()
     const historyValues = mergeHistory(durableHistory(), ports.history())
     const messages = durableMessages()
     setProviderPrediction(null)
-    scheduler.schedule({ sessionId: id, generation, draft: value, history: historyValues, messages }, result => {
-      if (ports.sessionId() !== id || ports.runtime().generation !== generation || ports.draft() !== '') return
+    scheduler.schedule({ sessionId: id, generation: requestedGeneration, draft: value, history: historyValues, messages }, result => {
+      if (ports.sessionId() !== id || generation() !== requestedGeneration || ports.draft() !== '') return
       const normalized = result?.trim()
       setProviderPrediction(normalized || null)
     })
   })
-  const dispose = () => predictionScheduler?.dispose()
+  const dispose = () => {
+    unsubscribe()
+    predictionScheduler()?.dispose()
+  }
   onCleanup(dispose)
 
   return {

@@ -2,7 +2,11 @@
    Mode-specific geometry lives with the renderer; persisted widget identities stay unchanged. */
 .term-assistant-role-mark, .term-reasoning-icon, .input-submit-btn { display:none; }
 
+.app[data-interface-mode="modern-gui"] .solid-workbench-content-column {
+  --reading-column-inset:var(--ui-space-6);
+}
 .app[data-interface-mode="modern-gui"] .term {
+  padding-inline:var(--reading-column-inset,var(--ui-space-6));
   --modern-avatar-size:28px;
   --modern-avatar-gap:12px;
   --modern-row-gap:28px;
@@ -127,7 +131,7 @@
    long drafts to grow without overlapping controls; edit mode retains the layout canvas. */
 .app[data-interface-mode="modern-gui"] .solid-workbench-content-column > .control-center {
   width:calc(100% - 2 * var(--cc-margin-x,20px));
-  max-width:min(var(--reading-column-max-width,960px),calc(100% - 48px)); margin-inline:auto;
+  max-width:min(var(--reading-column-max-width,960px),calc(100% - 2 * var(--reading-column-inset))); margin-inline:auto;
 }
 .app[data-interface-mode="modern-gui"] .control-center:not(.cc-editing) {
   height:auto; min-height:var(--cc-min-height,76px); padding:0;
@@ -198,10 +202,10 @@
 .app[data-interface-mode="modern-gui"] .cmd-item.active { background:var(--state-selected-bg); }
 
 @media (max-width:720px) {
+  .app[data-interface-mode="modern-gui"] .solid-workbench-content-column { --reading-column-inset:var(--ui-space-4); }
   .app[data-interface-mode="modern-gui"] .term { --modern-avatar-size:24px; --modern-avatar-gap:8px; --modern-row-gap:22px; }
   .app[data-interface-mode="modern-gui"] .term-user-bubble { max-width:100%; padding:10px 12px; }
   .app[data-interface-mode="modern-gui"] .term-tool { margin-left:0; }
-  .app[data-interface-mode="modern-gui"] .solid-workbench-content-column > .control-center { max-width:calc(100% - 24px); }
   .app[data-interface-mode="modern-gui"] .cc-status-row :is(.cc-model-trigger,.cc-permission-trigger,.cc-reasoning-trigger) { max-width:120px; }
 }
 .app[data-interface-mode="terminal-like"] .term-tool-head { min-height:26px; }

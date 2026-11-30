@@ -578,7 +578,7 @@ impl<R: tauri::Runtime> NotificationPump<R> {
             .client_generation
             .load(std::sync::atomic::Ordering::Acquire);
         let client_generation = runtime.client_generation.clone();
-        let agents = handles.agents.clone();
+        let agents = handles.config.agents.clone();
         let protocol_adapters = handles.protocol_adapters.clone();
         let agent_runtime = runtime.agent_runtime.clone();
         let runtimes = handles.runtimes.clone();

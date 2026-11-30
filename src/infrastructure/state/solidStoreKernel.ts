@@ -18,7 +18,7 @@ import { createStore, produce } from 'solid-js/store'
  * - `subscribe(listener)` 收 `(state, prevState)`；⚠️ prevState 与 state 同一引用且为**写后值**
  *   （produce/reconcile 就地改写裸对象，无写前快照）——不要拿它做 diff，zustand 语义在此不成立。
  * - `getInitialState()` 返回**创建时的初始对象**（浅捕获；嵌套对象与 zustand 一样
- *   不做深拷贝——写入方各自负责 clone，见 themeStore resetTheme 的 structuredClone）。
+ *   不做深拷贝——写入方各自负责 clone，见 themeStore.applyLandingPlan 的 structuredClone）。
  * - 状态本体是 Solid store 代理：引用跨写入稳定，读取方拿到的代理可当不可变快照用
  *   （一切写入必须经 action 的 set，代理外无写通道）。
  */

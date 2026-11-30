@@ -8,6 +8,29 @@ use crate::error::PylonError;
 use crate::AppState;
 use pylon_foundations::await_guard::HeldAcrossAwait;
 
+/// Agent configuration shared by the host and its lifecycle handles. Only the
+/// disk update/initialize commands in this module acquire the write sequencer.
+pub(crate) struct AgentConfigDomain {
+    write_lock: tokio::sync::Mutex<()>,
+    pub(crate) agents: Arc<std::sync::Mutex<std::collections::HashMap<String, AgentDef>>>,
+    pub(crate) active_agent: std::sync::Mutex<String>,
+    pub(crate) verified_agent_fingerprints: super::verification::VerificationVouchers,
+}
+
+impl AgentConfigDomain {
+    pub(crate) fn new(
+        agents: std::collections::HashMap<String, AgentDef>,
+        active_agent: String,
+    ) -> Self {
+        Self {
+            write_lock: tokio::sync::Mutex::new(()),
+            agents: Arc::new(std::sync::Mutex::new(agents)),
+            active_agent: std::sync::Mutex::new(active_agent),
+            verified_agent_fingerprints: super::verification::VerificationVouchers::new(),
+        }
+    }
+}
+
 #[tauri::command]
 // agent_lifecycle 跨 await：reload 全程与连接状态机串行，防 reload 撕裂在途连接
 // L13/锁面例外：reload 是 registry 操作，只持 active runtime 的 agent_lifecycle、
@@ -35,11 +58,12 @@ pub(crate) async fn reload_agents(
     let agent_count = new_agents.len();
     let removed: Vec<String> = {
         let active_agent = state
+            .config
             .active_agent
             .lock()
             .map_err(|error| error.to_string())?
             .clone();
-        let mut agents = state.agents.lock().map_err(|e| e.to_string())?;
+        let mut agents = state.config.agents.lock().map_err(|e| e.to_string())?;
         if !active_agent.is_empty() && !new_agents.contains_key(&active_agent) {
             return Err(PylonError::Protocol(format!(
                 "agent config cannot remove active agent: {active_agent}"
@@ -115,7 +139,7 @@ pub(crate) async fn update_agents_config(
 /// `effective_config_path()`（`config_path_override=None`，行为不变）；测试注入
 /// 临时配置路径，不再 `set_var` 进程全局 `PYLON_AGENTS_CONFIG`（进程级 env 变异
 /// 与并行测试竞态）。
-// config_write_lock 跨 await：串行「读→校验→写盘→提交」全窗口，防基于旧版本互相覆盖
+// config.write_lock 跨 await：串行「读→校验→写盘→提交」全窗口，防基于旧版本互相覆盖
 pub(crate) async fn update_agents_config_via(
     state: tauri::State<'_, AppState>,
     scope: String,
@@ -127,7 +151,7 @@ pub(crate) async fn update_agents_config_via(
     use crate::agent_config::ConfigError;
     let inner = state.inner();
     // 写序锁：读当前→生成候选→校验→写盘→内存提交全程串行，防基于旧版本互相覆盖
-    let _write_guard = HeldAcrossAwait::new(inner.config_write_lock.lock().await);
+    let _write_guard = HeldAcrossAwait::new(inner.config.write_lock.lock().await);
     // 1. 来源检查：embedded 无外部写入目标 → config_read_only（绝不 fallback 当前目录）
     let path = match config_path_override {
         Some(path) => path,
@@ -137,7 +161,7 @@ pub(crate) async fn update_agents_config_via(
     let expected_revision =
         expected_revision.ok_or(PylonError::Config(ConfigError::RevisionRequired))?;
     // 跨进程 lease 覆盖“重读 baseline → 生成/校验候选 → 提交”整个窗口。
-    // 进程内 config_write_lock 只负责当前 AppState，不能代替文件级互斥。
+    // 进程内 config.write_lock 只负责当前 AppState，不能代替文件级互斥。
     let config_lease = crate::agent_config::ConfigLease::acquire(&path)?;
     // 2. 读当前原文（tokio::fs 异步读，不阻塞 async 运行时）
     let content = tokio::fs::read_to_string(&path).await.map_err(|error| {
@@ -181,21 +205,25 @@ pub(crate) async fn update_agents_config_via(
     // 4. active agent 保护（写盘前，只读不写）：候选不得删除当前 active agent；
     // 同时计算 removed diff，供写盘成功后再清理（施工文档 §2.1）。
     let removed: Vec<String> = {
-        let active = inner.active_agent.lock().map_err(|e| e.to_string())?;
-        let agents = inner.agents.lock().map_err(|e| e.to_string())?;
+        let active = inner
+            .config
+            .active_agent
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let agents = inner.config.agents.lock().map_err(|e| e.to_string())?;
         removed_agents_guard(&agents, &new_agents, &active)?
     };
     // 4.5 #422 连接测试凭证门禁（写盘前，fail-closed）：编辑类 scope 的候选若
     // 变更了目标 agent 的 launch 指纹，必须持有该指纹通过 test_agent_candidate
     // 的凭证（B1 前端三道门的后端强制面——绕过 UI 的 CLI/直连 IPC 同样受限）。
     {
-        let agents = inner.agents.lock().map_err(|e| e.to_string())?;
+        let agents = inner.config.agents.lock().map_err(|e| e.to_string())?;
         enforce_connection_voucher(
             &scope,
             agent_id.as_deref(),
             &agents,
             &new_agents,
-            &inner.verified_agent_fingerprints,
+            &inner.config.verified_agent_fingerprints,
         )?;
     }
     // 5. 原子写盘（替换语义）。先落盘、后提交内存：写盘失败时 registry 不变
@@ -216,7 +244,7 @@ pub(crate) async fn update_agents_config_via(
     .map_err(|error| PylonError::Io(error.to_string()))??;
     // 6. 磁盘成功后提交内存 registry（与 reload_agents 的原子替换同语义）。
     {
-        let mut agents = inner.agents.lock().map_err(|e| e.to_string())?;
+        let mut agents = inner.config.agents.lock().map_err(|e| e.to_string())?;
         *agents = new_agents;
     }
     // 7. 幽灵 runtime 清理（与 reload_agents 同款：abort + kill + 移除）
@@ -241,7 +269,7 @@ pub(crate) async fn update_agents_config_via(
         )]),
     );
     // 9. 返回摘要（不返回完整敏感配置）
-    let agent_count = inner.agents.lock().map(|a| a.len()).unwrap_or(0);
+    let agent_count = inner.config.agents.lock().map(|a| a.len()).unwrap_or(0);
     let revision = crate::agent_config::config_revision_for_path(&path)?;
     let config_activation_state = agent_id
         .as_deref()
@@ -262,7 +290,7 @@ pub(crate) async fn update_agents_config_via(
 /// 不写 `data/agents.yaml`，不写 AppData。走与 `update_agents_config` 相同的
 /// 候选校验、原子写盘、内存提交与 gateway reload。
 #[tauri::command]
-// 同 update_agents_config_via：config_write_lock 串行初始化事务全窗口
+// 同 update_agents_config_via：config.write_lock 串行初始化事务全窗口
 pub(crate) async fn initialize_agents_config(
     state: tauri::State<'_, AppState>,
     agent_id: Option<String>,
@@ -270,7 +298,7 @@ pub(crate) async fn initialize_agents_config(
 ) -> Result<serde_json::Value, PylonError> {
     use crate::agent_config::ConfigError;
     let inner = state.inner();
-    let _write_guard = HeldAcrossAwait::new(inner.config_write_lock.lock().await);
+    let _write_guard = HeldAcrossAwait::new(inner.config.write_lock.lock().await);
 
     // 1. 仅 embedded source 允许初始化（已有外部配置时直接走 update_agents_config）
     if crate::agent_config::effective_config_path().is_some() {
@@ -343,8 +371,13 @@ pub(crate) async fn initialize_agents_config(
 
     // 4. 磁盘成功后提交内存（embedded → external；active 不在新配置时切到新默认）
     let removed: Vec<String> = {
-        let mut agents = inner.agents.lock().map_err(|e| e.to_string())?;
-        let mut active = inner.active_agent.lock().map_err(|e| e.to_string())?;
+        // Match the active-agent → registry order used by readers and update_agents_config.
+        let mut active = inner
+            .config
+            .active_agent
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let mut agents = inner.config.agents.lock().map_err(|e| e.to_string())?;
         let removed = agents
             .keys()
             .filter(|id| !new_agents.contains_key(*id))
@@ -378,15 +411,15 @@ pub(crate) async fn initialize_agents_config(
             ),
             (
                 "agentCount".to_string(),
-                serde_json::Value::from(inner.agents.lock().map(|a| a.len()).unwrap_or(0)),
+                serde_json::Value::from(inner.config.agents.lock().map(|a| a.len()).unwrap_or(0)),
             ),
         ]),
     );
     Ok(serde_json::json!({
         "applied": true,
         "scope": "initialize",
-        "agentCount": inner.agents.lock().map(|a| a.len()).unwrap_or(0),
-        "defaultAgentId": inner.active_agent.lock().map(|a| a.clone()).unwrap_or_default(),
+        "agentCount": inner.config.agents.lock().map(|a| a.len()).unwrap_or(0),
+        "defaultAgentId": inner.config.active_agent.lock().map(|a| a.clone()).unwrap_or_default(),
         "revision": revision,
     }))
 }
