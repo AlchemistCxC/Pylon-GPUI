@@ -156,7 +156,7 @@ fn rejects_invalid_batches_and_preserves_original() {
             "typo",
         ),
         (
-            r#"{"agents":{"a":{"name":"bad","transport":"stdio","exe":"bad","env":{"PYLON_ACP_HOST_TOOLS":"host"}}}}"#,
+            r#"{"agents":{"a":{"name":"bad","transport":"stdio","exe":"bad","env":{"PYLON_ACP_HOST_TOOLS":"unknown"}}}}"#,
             "PYLON_ACP_HOST_TOOLS",
         ),
         (

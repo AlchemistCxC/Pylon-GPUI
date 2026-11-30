@@ -29,4 +29,4 @@ is recorded in the "modifications" field of the corresponding entry.
 - 未在 ORIGIN.md 登记的 codeg 代码不得进入本仓库。
 
 Pylon GPUI is a native Rust derivative of Pylon. The ACP, core,
-foundations and test-agent crates originate from the upstream Pylon project.
+foundations, agent-history and test-agent crates originate from the upstream Pylon project.

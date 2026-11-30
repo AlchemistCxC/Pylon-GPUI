@@ -20,5 +20,5 @@ jobs:
         shell: pwsh
         run: |
           $env:PYLON_GPUI_TEST_AGENT = (Resolve-Path target/debug/pylon-fake-agent.exe).Path
-          cargo test --locked -p pylon-gpui acp::tests -- --ignored
+          cargo test --locked -p pylon-gpui acp:: -- --ignored
       - run: cargo clippy --locked --workspace --all-targets --features pylon-fake-agent/test-agent --no-deps -- -D warnings

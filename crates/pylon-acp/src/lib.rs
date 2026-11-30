@@ -45,7 +45,7 @@ mod protocol;
 pub use prediction::PredictionLane;
 mod replay;
 mod windows_launch;
-pub use engine::RequestId;
+pub use engine::{RequestId, ResponderHandle};
 pub mod stderr;
 mod stderr_tail;
 pub use stderr_tail::StderrTail;

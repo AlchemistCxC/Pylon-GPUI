@@ -75,6 +75,8 @@ impl TerminalInstance {
         };
         match status {
             Ok(Some(status)) => {
+                // Release inherited pipe handles held by descendants when the leader exits.
+                let _ = self.child.lock().await.kill_and_wait();
                 if !retry.published_unknown {
                     self.drain_readers().await;
                     self.mark_exited(super::terminal_policy::map_exit_status(status));
@@ -212,26 +214,58 @@ impl TerminalRegistry {
     ) -> Result<String, String> {
         let shell = shell.unwrap_or_else(|| default_platform_shell(None));
         let mut command = std::process::Command::new(&shell);
+        command.args(shell_wrapper_args(&shell, line));
+        self.create_command(session_id, command, cwd, output_limit)
+            .await
+    }
+
+    /// ACP terminal/create supplies an executable and argv, independent of any shell.
+    pub async fn create_command(
+        &self,
+        session_id: String,
+        mut command: std::process::Command,
+        cwd: Option<&Path>,
+        output_limit: Option<usize>,
+    ) -> Result<String, String> {
         command
-            .args(shell_wrapper_args(&shell, line))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        // #348 A3 + #363-1：terminal 输出走管道、不在用户桌面开控制台窗口；
-        // agent 侧 terminal 与 agent 本体同属「agent 子进程」，同享 UTF-8 环境钉死。
+        let explicit: Vec<_> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(|s| s.to_owned())))
+            .collect();
         super::process::configure_agent_child(&mut command);
+        for (k, v) in explicit {
+            if let Some(v) = v {
+                command.env(k, v);
+            } else {
+                command.env_remove(k);
+            }
+        }
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        // #363-2：与 agent 本体同一处置——fork→exec 窗口的 ETXTBSY 在预算内重试。
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         let child = super::process::spawn_retrying_exec_busy(|| command.spawn())
             .await
             .map_err(|e| e.to_string())?;
-        let mut child = ManagedChild::new(child);
+        let mut child = ManagedChild::new_terminal(child);
         let stdout = child.take_stdout().map_err(|e| e.to_string())?;
         let stderr = child.take_stderr().map_err(|e| e.to_string())?;
         let limit = resolve_output_limit(output_limit);
         let (id, terminal) = self.insert(session_id, limit, child).await;
+        let stdout_reader = spawn_reader(stdout, terminal.clone());
+        let stderr_reader = spawn_reader(stderr, terminal.clone());
+        terminal
+            .reader_handles
+            .lock()
+            .await
+            .extend([stdout_reader, stderr_reader]);
         let watcher = terminal.clone();
         tokio::spawn(async move {
             let mut poll_delay = PROCESS_POLL_INTERVAL;
@@ -245,8 +279,6 @@ impl TerminalRegistry {
                         };
                         let _ = tokio::task::spawn_blocking(move || {
                             let mut child = child;
-                            let _ = child.terminate_gracefully();
-                            std::thread::sleep(super::terminal_policy::KILL_ESCALATE_GRACE);
                             child.kill_and_wait()
                         }).await;
                         watcher.drain_readers().await;
@@ -263,13 +295,6 @@ impl TerminalRegistry {
                 }
             }
         });
-        let stdout_reader = spawn_reader(stdout, terminal.clone());
-        let stderr_reader = spawn_reader(stderr, terminal.clone());
-        terminal
-            .reader_handles
-            .lock()
-            .await
-            .extend([stdout_reader, stderr_reader]);
         Ok(id)
     }
 
@@ -310,6 +335,10 @@ impl TerminalRegistry {
             ));
         }
         Ok(terminal)
+    }
+
+    pub async fn retained_count(&self) -> usize {
+        self.terminals.lock().await.len()
     }
 
     pub async fn snapshot(&self, id: &str, session_id: &str) -> Result<TerminalSnapshot, String> {
@@ -359,18 +388,10 @@ impl TerminalRegistry {
     /// #316：清空注册表全部终端（`stop_agent_runtime` 停旧 runtime 时调用），
     /// 返回清理数。
     pub async fn clear(&self) -> usize {
-        let ids: Vec<String> = {
-            let terminals = self.terminals.lock().await;
-            terminals.keys().cloned().collect()
-        };
-        for id in &ids {
-            // 同 release_session：检视位临时守卫不得跨 kill().await（#414）。
-            let terminal = self.terminals.lock().await.remove(id);
-            if let Some(terminal) = terminal {
-                let _ = terminal.kill().await;
-            }
-        }
-        ids.len()
+        let owned = std::mem::take(&mut *self.terminals.lock().await);
+        let count = owned.len();
+        futures_util::future::join_all(owned.values().map(|terminal| terminal.kill())).await;
+        count
     }
 }
 

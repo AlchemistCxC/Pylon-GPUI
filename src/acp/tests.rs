@@ -61,6 +61,15 @@ impl Fixture {
     }
 
     fn start_executable(scenario: &str, executable: String) -> Self {
+        Self::with_options(scenario, executable, SessionOptions::default(), None)
+    }
+
+    fn with_options(
+        scenario: &str,
+        executable: String,
+        options: SessionOptions,
+        start: Option<Control>,
+    ) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let trace = std::env::temp_dir().join(format!(
@@ -68,7 +77,7 @@ impl Fixture {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut agent = Agent::stdio("fixture", "Fixture", executable);
+        let mut agent = Agent::stdio(scenario, "Fixture", executable);
         agent.args = vec![
             "--scenario".into(),
             scenario.into(),
@@ -83,7 +92,10 @@ impl Fixture {
                 (pylon_acp::MAX_PENDING_PERMISSIONS + 2).to_string(),
             ]);
         }
-        let (input, events) = launch(agent, std::env::temp_dir());
+        let (input, events) = match start {
+            Some(start) => launch_control(agent, std::env::temp_dir(), options, start),
+            None => launch_with(agent, std::env::temp_dir(), options),
+        };
         Self {
             trace,
             input,
@@ -92,6 +104,18 @@ impl Fixture {
     }
 
     fn next(&self) -> Event {
+        loop {
+            match self.next_raw() {
+                Event::Negotiated(_)
+                | Event::Session { .. }
+                | Event::Stop(_)
+                | Event::Update(_) => continue,
+                event => return event,
+            }
+        }
+    }
+
+    fn next_raw(&self) -> Event {
         RUNTIME.get().unwrap().as_ref().unwrap().block_on(async {
             tokio::time::timeout(Duration::from_secs(15), self.events.recv())
                 .await
@@ -143,7 +167,7 @@ impl Drop for Fixture {
 
 #[test]
 #[ignore = "requires built pylon-fake-agent; set PYLON_GPUI_TEST_AGENT"]
-fn acp_multiple_turns_preserve_stream_order_and_advertise_no_host_capabilities() {
+fn acp_multiple_turns_preserve_stream_order_and_advertise_configured_host_capabilities() {
     let peer = Fixture::start("tool");
     assert_eq!(peer.next(), Event::Ready);
     for _ in 0..3 {
@@ -168,7 +192,13 @@ fn acp_multiple_turns_preserve_stream_order_and_advertise_no_host_capabilities()
     peer.shutdown();
     let frames = peer.frame_log();
     assert_eq!(frames[0]["method"], "initialize");
-    assert_eq!(frames[0]["params"]["clientCapabilities"], json!({}));
+    let caps = &frames[0]["params"]["clientCapabilities"];
+    assert_eq!(
+        caps["fs"],
+        json!({"readTextFile":true,"writeTextFile":true})
+    );
+    assert_eq!(caps["elicitation"], json!({"form":{},"url":{}}));
+    assert!(caps.get("terminal").is_none());
     assert_eq!(frames[1]["method"], "session/new");
     assert_eq!(
         frames[1]["params"]["cwd"],
@@ -463,7 +493,11 @@ fn acp_last_handle_drop_interrupts_an_incomplete_handshake() {
             .unwrap()
             .unwrap()
     });
-    assert_eq!(event, Event::Closed);
+    if matches!(event, Event::Negotiated(_)) {
+        assert_eq!(events.recv_blocking().unwrap(), Event::Closed);
+    } else {
+        assert_eq!(event, Event::Closed);
+    }
     std::fs::remove_file(trace).unwrap();
 }
 
@@ -487,9 +521,17 @@ async fn acp_explicit_close_obeys_disabled_close_rpc_and_output_drop_cancels_set
     let (input, commands, closing) = SessionHandle::channel();
     let (events, output) = async_channel::bounded(32);
     let (result, ()) = tokio::join!(
-        session(def, std::env::temp_dir(), commands, closing, &events),
+        session(
+            (agent.id.clone(), def),
+            std::env::temp_dir(),
+            SessionOptions::default(),
+            None,
+            commands,
+            closing,
+            &events
+        ),
         async {
-            assert_eq!(output.recv().await.unwrap(), Event::Ready);
+            while !matches!(output.recv().await.unwrap(), Event::Ready) {}
             input.send(Command::Shutdown).unwrap();
         }
     );
@@ -520,3 +562,6 @@ async fn acp_explicit_close_obeys_disabled_close_rpc_and_output_drop_cancels_set
     assert!(handle.send(Command::Cancel).is_err());
     std::fs::remove_file(trace).unwrap();
 }
+
+#[path = "session_tests.rs"]
+mod sessions;

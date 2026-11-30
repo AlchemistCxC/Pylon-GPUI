@@ -1,5 +1,6 @@
-use super::{Phase, Role, SubmitDraft, Workbench};
+use super::{Phase, SubmitDraft, Workbench};
 use crate::ui::chat::Message;
+use crate::ui::chat::Role;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, Stateful, Window, div, list,
     prelude::*, px, rgb,
@@ -13,7 +14,7 @@ const GREEN: u32 = 0x166550;
 const PALE: u32 = 0xe2f0e8;
 const WHITE: u32 = 0xffffff;
 
-fn action(
+pub(super) fn action(
     id: impl Into<ElementId>,
     label: impl Into<String>,
     primary: bool,
@@ -42,13 +43,15 @@ fn action(
         .border_color(rgb(if primary && enabled { GREEN } else { LINE }))
         .when(enabled, |button| {
             button
+                .tab_index(0)
+                .focus(|s| s.border_color(rgb(GREEN)))
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(if primary { 0x10513f } else { 0xf0f5f1 })))
         })
         .child(label.into())
 }
 
-fn section_label(text: &'static str) -> Div {
+pub(super) fn section_label(text: &'static str) -> Div {
     div()
         .text_xs()
         .text_color(rgb(MUTED))
@@ -78,6 +81,8 @@ impl Workbench {
             agents = agents.child(
                 div()
                     .id(("agent", ix))
+                    .tab_index(0)
+                    .focus(|s| s.bg(rgb(PALE)))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -103,9 +108,19 @@ impl Workbench {
             );
         }
         let mut history = div().w_full().flex().flex_col().gap_1();
-        for (ix, chat) in self.chats.iter().enumerate().rev() {
+        for (ix, chat) in self
+            .chats
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, c)| !c.archive.removed())
+        {
             let selected = self.active == Some(ix);
-            let subtitle = if chat.permissions.is_empty() {
+            let subtitle = if chat.archive.is_external_snapshot() {
+                "导入快照 · 只读"
+            } else if !chat.session.forms.is_empty() {
+                "等待答复"
+            } else if chat.permissions.is_empty() {
                 chat.phase.label()
             } else {
                 "等待授权"
@@ -113,6 +128,8 @@ impl Workbench {
             history = history.child(
                 div()
                     .id(("history", ix))
+                    .tab_index(0)
+                    .focus(|s| s.bg(rgb(PALE)))
                     .w_full()
                     .flex()
                     .flex_col()
@@ -191,7 +208,11 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .pb_2()
-                            .child(section_label("Agent"))
+                            .child(
+                                action("manage-agents", "管理 Agent", false, true).on_click(
+                                    cx.listener(|this, _, w, cx| this.open_manager(w, cx)),
+                                ),
+                            )
                             .child(choose),
                     )
                     .child(agents)
@@ -202,7 +223,11 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(section_label("会话"))
+                            .child(
+                                action("archive-history", "本地历史", false, true).on_click(
+                                    cx.listener(|this, _, w, cx| this.open_history(w, cx)),
+                                ),
+                            )
                             .child(action("create", "＋ 新会话", true, can_create).when(
                                 can_create,
                                 |el| {
@@ -291,6 +316,7 @@ impl Workbench {
     fn conversation(&self, ix: usize, cx: &Context<Self>) -> Div {
         let chat = &self.chats[ix];
         let phase = chat.phase;
+        let read_only = chat.archive.is_external_snapshot();
         let view = cx.weak_entity();
         let messages = list(chat.list.clone(), move |row, _, cx| {
             view.read_with(cx, |this, _| {
@@ -305,66 +331,85 @@ impl Workbench {
             .unwrap_or_else(|| div().into_any_element())
         })
         .size_full();
-        let mut pane =
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px_5()
-                        .py_3()
-                        .border_b_1()
-                        .border_color(rgb(LINE))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(chat.name.clone()),
-                                )
-                                .child(div().truncate().text_xs().text_color(rgb(MUTED)).child(
-                                    format!("{}  ·  {}", chat.agent.name, chat.cwd.display()),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().text_xs().text_color(rgb(MUTED)).child(phase.label()))
-                                .when(phase.can_send() && chat.pending_prompt.is_some(), |el| {
-                                    el.child(
-                                        action("retry-turn", "重试上一条", false, true).on_click(
-                                            cx.listener(|this, _, _, cx| this.retry_turn(cx)),
-                                        ),
-                                    )
-                                })
-                                .when(chat.tx.is_some(), |el| {
-                                    el.child(action("disconnect", "断开", false, true).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.chats[ix].disconnect();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                })
-                                .when(phase.retryable(), |el| {
+        let mut pane = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_5()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(chat.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "{}  ·  {}",
+                                        chat.agent.name,
+                                        chat.cwd.display()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(if read_only {
+                                "导入快照 · 只读"
+                            } else {
+                                phase.label()
+                            }))
+                            .when(phase.can_send() && chat.pending_prompt.is_some(), |el| {
+                                el.child(action("retry-turn", "重试上一条", false, true).on_click(
+                                    cx.listener(|this, _, window, cx| this.retry_turn(window, cx)),
+                                ))
+                            })
+                            .when(chat.tx.is_some(), |el| {
+                                el.child(action("disconnect", "断开", false, true).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.chats[ix].disconnect();
+                                        this.remember_chat(ix, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .when(
+                                phase.retryable()
+                                    && !read_only
+                                    && self.catalog.agents.iter().any(|a| a.id == chat.agent.id),
+                                |el| {
                                     el.child(action("reconnect", "重新连接", false, true).on_click(
                                         cx.listener(|this, _, window, cx| {
                                             this.reconnect(window, cx)
                                         }),
                                     ))
-                                }),
-                        ),
-                )
-                .child(div().flex_1().min_h_0().overflow_hidden().child(messages));
+                                },
+                            ),
+                    ),
+            )
+            .when(!read_only, |pane| pane.child(self.tabs(ix, cx)))
+            .child(div().flex_1().min_h_0().overflow_hidden().child(messages));
+        if read_only {
+            return pane;
+        }
         if let Some(request) = chat.permissions.front() {
             let generation = chat.generation;
             let request_id = request.request;
@@ -386,6 +431,9 @@ impl Workbench {
             ));
             pane = pane.child(
                 div()
+                    .id(("permission-card", ix))
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
                     .mx_5()
                     .mb_2()
                     .p_3()
@@ -401,31 +449,68 @@ impl Workbench {
                     .child(actions),
             );
         }
-        let can_send = !self.closing
-            && phase.can_send()
-            && self
+        if chat.permissions.is_empty()
+            && let Some(form) = self.host_form(ix, cx)
+        {
+            pane = pane.child(form);
+        }
+        if let Some(suggestion) = self.native_suggestion(ix, cx) {
+            pane = pane.child(suggestion);
+        }
+        let has_draft = !chat.files.is_empty()
+            || !chat.links.is_empty()
+            || self
                 .input
                 .read(cx)
                 .text()
                 .chunks()
-                .any(|part| !part.trim().is_empty());
-        let controls = if matches!(phase, Phase::Streaming | Phase::Cancelling) {
-            action(
-                "cancel",
-                if phase == Phase::Cancelling {
-                    "正在取消"
-                } else {
-                    "停止回复"
-                },
-                false,
-                phase == Phase::Streaming,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+                .any(|c| !c.trim().is_empty());
+        let busy = matches!(phase, Phase::Streaming | Phase::Cancelling);
+        let can_send = chat.session.pending.is_none()
+            && chat.session.prediction.is_none()
+            && !self.closing
+            && !chat.preparing
+            && has_draft
+            && (phase.can_send() || busy || chat.edit.is_some());
+        let mut controls = div().flex().items_center().gap_1();
+        if busy {
+            controls = controls.child(
+                action(
+                    "cancel",
+                    if phase == Phase::Cancelling {
+                        "正在取消"
+                    } else {
+                        "停止回复"
+                    },
+                    false,
+                    phase == Phase::Streaming,
+                )
+                .when(phase == Phase::Streaming, |b| {
+                    b.on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+                }),
+            );
+        }
+        if chat.edit.is_some() {
+            controls = controls.child(
+                action("cancel-edit", "取消修改", false, true)
+                    .on_click(cx.listener(move |this, _, w, cx| this.cancel_edit(ix, w, cx))),
+            );
+        }
+        let label = if chat.edit.is_some() {
+            "保存修改"
+        } else if chat.preparing {
+            "准备附件…"
+        } else if busy || !chat.queue.is_empty() {
+            "排队发送"
         } else {
-            action("send", "发送", true, can_send).when(can_send, |el| {
-                el.on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-            })
+            "发送"
         };
+        controls = controls.child(action("send", label, true, can_send).when(can_send, |el| {
+            el.on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+        }));
+        if !chat.queue.is_empty() {
+            pane = pane.child(self.queue_panel(ix, cx));
+        }
         pane.child(
             div()
                 .key_context("PylonComposer")
@@ -439,14 +524,23 @@ impl Workbench {
                         .flex_col()
                         .gap_2()
                         .child(Input::new(&self.input))
-                        .child(div().flex().justify_end().child(controls)),
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(self.attachments(ix, cx))
+                                .child(controls),
+                        ),
                 ),
         )
     }
 }
 
 impl Render for Workbench {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_form(window, cx);
         let main = match self.active {
             Some(ix) => self.conversation(ix, cx),
             None => {
