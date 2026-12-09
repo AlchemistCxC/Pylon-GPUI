@@ -1,8 +1,11 @@
 //! Import and persist local subprocess definitions without starting the agent.
 #[path = "model/import.rs"]
 mod config;
+pub(crate) mod management;
 #[path = "model/storage.rs"]
 mod storage;
+
+pub(crate) use storage::data_dir;
 
 use std::{
     collections::BTreeMap,
@@ -20,6 +23,7 @@ pub struct Agent {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
+    pub mcp_servers: Vec<serde_json::Value>,
     provider: Option<String>,
     hermes_profile: Option<String>,
     protocol: Option<AcpProtocolConfig>,
@@ -50,6 +54,7 @@ impl Agent {
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: None,
+            mcp_servers: Vec::new(),
             provider: None,
             hermes_profile: None,
             protocol: None,

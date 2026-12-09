@@ -30,3 +30,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 # #414：接入 workspace 级 lint 清单（src-tauri/Cargo.toml [workspace.lints]）。
 [lints]
 workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

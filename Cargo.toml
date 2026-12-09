@@ -8,7 +8,7 @@ default-run = "pylon-gpui"
 
 [workspace]
 resolver = "2"
-members = ["crates/pylon-acp", "crates/pylon-core", "crates/pylon-foundations", "crates/pylon-fake-agent"]
+members = ["crates/pylon-acp", "crates/pylon-agent-history", "crates/pylon-core", "crates/pylon-foundations", "crates/pylon-fake-agent"]
 
 [workspace.lints.clippy]
 
@@ -16,9 +16,15 @@ members = ["crates/pylon-acp", "crates/pylon-core", "crates/pylon-foundations", 
 workspace = true
 
 [dependencies]
+cap-std = "4"
+base64 = "0.23"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+url = "2"
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 pylon-acp = { path = "crates/pylon-acp" }
+pylon-agent-history = { path = "crates/pylon-agent-history" }
 pylon-core = { path = "crates/pylon-core" }
 pylon-foundations = { path = "crates/pylon-foundations" }
 async-channel = "2"
@@ -32,3 +38,9 @@ agent-client-protocol-schema = "1.9.1"
 
 [profile.dev]
 debug = 0
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = {version="0.61.2",features=["Win32_Foundation","Win32_Security","Win32_System_Threading"]}

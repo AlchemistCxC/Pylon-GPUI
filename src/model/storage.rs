@@ -11,7 +11,7 @@ use tempfile::NamedTempFile;
 
 const CATALOG: &str = "agents.json";
 
-pub(super) fn data_dir() -> Result<PathBuf, String> {
+pub(crate) fn data_dir() -> Result<PathBuf, String> {
     if let Some(path) = env::var_os("PYLON_GPUI_DATA_DIR") {
         if path.is_empty() {
             return Err("PYLON_GPUI_DATA_DIR 不能为空".into());
@@ -33,7 +33,7 @@ pub(super) fn data_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "找不到用户数据目录；可设置 PYLON_GPUI_DATA_DIR".into())
 }
 
-fn read_entries(directory: &Path) -> Result<Entries, String> {
+pub(super) fn read_entries(directory: &Path) -> Result<Entries, String> {
     let bytes = match fs::read(directory.join(CATALOG)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Entries::new()),
@@ -105,4 +105,34 @@ pub(super) fn import(path: &Path, directory: &Path) -> Result<(Catalog, usize), 
         save(&Document { agents }, directory).map_err(|e| format!("无法保存导入的 Agent：{e}"))?;
     }
     Ok((catalog, count))
+}
+
+pub(super) fn change(
+    directory: &Path,
+    id: &str,
+    expected: Option<&serde_json::Value>,
+    replacement: Option<serde_json::Value>,
+) -> Result<Catalog, String> {
+    let _lock = lock(directory).map_err(|e| format!("无法锁定 Agent 目录：{e}"))?;
+    let mut entries = read_entries(directory)?;
+    if entries.get(id) != expected {
+        return Err("配置已被其他窗口修改，请重新打开后编辑".into());
+    }
+    match replacement {
+        Some(value) => {
+            if value["default"] == true {
+                for old in entries.values_mut().filter(|v| v["default"] == true) {
+                    old["default"] = false.into();
+                }
+            }
+            entries.insert(id.to_owned(), value);
+        }
+        None => {
+            entries.remove(id);
+        }
+    }
+    let catalog = config::materialize(&entries)?;
+    save(&Document { agents: entries }, directory)
+        .map_err(|e| format!("无法保存 Agent 配置：{e}"))?;
+    Ok(catalog)
 }

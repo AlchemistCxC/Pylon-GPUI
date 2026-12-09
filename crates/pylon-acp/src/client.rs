@@ -21,6 +21,7 @@ pub struct AcpClient {
     /// _meta 私有扩展）。连接成功才有；断开/未连接为 None。客户端替换时随新
     /// AcpClient 自然更新（generation 隔离保证旧客户端不污染）。
     capability_registry: CapabilityRegistry,
+    initialize_metadata: serde_json::Value,
     /// A1c：SDK 引擎是唯一后端（legacy 传输 `AcpBackend::Legacy` 已删除）。
     /// 共享字段（child/protocol/capability_registry/stderr_tail/wire_trace/
     /// crashed/crashed_watch）保留在 facade。
@@ -280,6 +281,7 @@ impl AcpClient {
             child: std::sync::Mutex::new(ManagedChild::empty()),
             protocol: pylon_core::agent_config::AcpProtocolConfig::default(),
             capability_registry: CapabilityRegistry::default(),
+            initialize_metadata: serde_json::Value::Null,
             session_ready: AtomicBool::new(false),
             establishment_order: default_establishment_order(),
             client_generation: 0,
@@ -407,6 +409,10 @@ impl AcpClient {
     }
 
     /// P1：initialize 握手返回的 agentCapabilities（连接成功才有）。
+    pub fn initialize_metadata(&self) -> &serde_json::Value {
+        &self.initialize_metadata
+    }
+
     pub fn agent_capabilities(&self) -> Option<&serde_json::Value> {
         self.capabilities().raw()
     }
@@ -568,6 +574,7 @@ impl AcpClient {
                     child: std::sync::Mutex::new(child),
                     protocol: pylon_core::hermes::runtime::effective_protocol(agent),
                     capability_registry: CapabilityRegistry::default(),
+                    initialize_metadata: serde_json::Value::Null,
                     backend,
                     crashed,
                     stopped: AtomicBool::new(false),
@@ -656,6 +663,7 @@ impl AcpClient {
                     }
                     return Err(failure.into());
                 }
+                client.initialize_metadata = initialize_response;
                 // B2：initialize 完成（能力协商成功）之后，session/new 才被允许。
                 client
                     .session_ready

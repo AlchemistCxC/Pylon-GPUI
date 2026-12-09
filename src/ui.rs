@@ -1,4 +1,5 @@
 mod chat;
+mod panels;
 mod workbench;
 
 use gpui::{
@@ -11,12 +12,6 @@ pub fn run() {
     Application::new().run(|cx| {
         gpui_component::init(cx);
         gpui_component::Theme::change(gpui_component::ThemeMode::Light, None, cx);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -30,12 +25,22 @@ pub fn run() {
             }),
             ..Default::default()
         };
-        if let Err(error) = cx.open_window(options, |window, cx| {
+        match cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| Workbench::new(window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         }) {
-            eprintln!("无法打开 Pylon 窗口：{error}");
-            cx.quit();
+            Ok(main) => {
+                cx.on_window_closed(move |cx| {
+                    if !cx.windows().contains(&main.into()) {
+                        cx.quit();
+                    }
+                })
+                .detach();
+            }
+            Err(error) => {
+                eprintln!("无法打开 Pylon 窗口：{error}");
+                cx.quit();
+            }
         }
         cx.activate(true);
     });
